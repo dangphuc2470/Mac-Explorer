@@ -62,7 +62,12 @@ info = {
     "LSMinimumSystemVersion": "13.0",
     "NSHighResolutionCapable": True,
     "NSPrincipalClass": "NSApplication",
-    "CFBundleDocumentTypes": [{"CFBundleTypeName": "Files and Folders", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate", "LSItemContentTypes": ["public.data", "public.folder", "public.volume", "public.text", "public.image", "public.audio", "public.movie", "public.archive", "com.adobe.pdf", "com.apple.package"]}],
+    "CFBundleDocumentTypes": [{
+        "CFBundleTypeName": "Files and Folders",
+        "CFBundleTypeRole": "Viewer",
+        "LSHandlerRank": "Alternate",
+        "LSItemContentTypes": ["public.data", "public.folder", "public.volume", "public.text", "public.image", "public.audio", "public.movie", "public.archive", "com.adobe.pdf", "com.apple.package", "com.microsoft.windows-executable"],
+    }],
     "NSLocalNetworkUsageDescription": "Discover nearby devices and connect to local network shared computers and file servers.",
     "NSBonjourServices": ["_smb._tcp"],
     "NSDesktopFolderUsageDescription": "Browse files on Desktop.",

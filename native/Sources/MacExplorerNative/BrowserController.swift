@@ -3,8 +3,9 @@ import ExplorerCore
 import Quartz
 import UniformTypeIdentifiers
 
-struct BrowserLocationState: Codable {
-  var selection = Set<String>()
+struct BrowserLocationState {
+  var selection = SelectionState()
+  var requestedPaths: Set<String>?
   var origin = NSPoint.zero
   var layout = ""
   var anchor: String?
@@ -12,17 +13,16 @@ struct BrowserLocationState: Codable {
   var revealPath: String?
 }
 
-struct BrowserTab: Codable {
+struct BrowserTab {
   var id = UUID()
   var history: [URL]
   var index = 0
-  var selectedPaths = Set<String>()
   var locationStates: [Int: BrowserLocationState] = [:]
-  enum CodingKeys: String, CodingKey { case id, history, index, selectedPaths }
   var directory: URL { history[index] }
 }
 
 final class BrowserController: NSViewController, NSMenuItemValidation, NSTableViewDataSource, NSTableViewDelegate, NSCollectionViewDataSource, NSCollectionViewDelegate, NSTextFieldDelegate, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+  weak var desktop: NativeDesktop?
   var versionControl: NativeVersionControl?
   var systemIntegration: NativeSystemIntegration?
   private var vcsStatus: NativeVCSStatus?
@@ -42,15 +42,23 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   private(set) var snapshot: DirectorySnapshot?
   private(set) var entries: [FileEntry] = []
   private(set) var loading = false
-  private var showsLoadingPlaceholder: Bool { loading && snapshot == nil }
+  private var loadingReplacesContents = false
+  private var loadingPlaceholderGeneration: Int?
+  private var loadingWithoutContents: Bool { loading && loadingReplacesContents }
   private(set) var lastError: String?
   private(set) var displayedMilliseconds = 0.0
   private var pendingLocationState: BrowserLocationState?
   var directory: URL { tabs[activeTab].directory }
   private var viewingTrash: Bool { directory.absoluteString == "explorer://trash" || directory.isFileURL && (directory.path == home.appendingPathComponent(".Trash").path || directory.path.hasPrefix(home.appendingPathComponent(".Trash").path + "/") || directory.pathComponents.contains(".Trashes")) }
   private var writable: Bool { directory.isFileURL && !searchActive && !viewingTrash }
-  var selectedPaths: Set<String> { get { tabs[activeTab].selectedPaths } set { tabs[activeTab].selectedPaths = newValue } }
-  var showHidden = false, ascending = true, compact = false, checkboxes = false, extensions = true, navigationPane = true
+  var selectedPaths: Set<String> {
+    get { Set(selectedEntries().map(\.id)) }
+    set { selectionManager.replaceSelection(paths: newValue) }
+  }
+  var showHidden = false, ascending = true, foldersFirst = true, compact = false, extensions = true, navigationPane = true
+  var checkboxes = false {
+    didSet { if oldValue != checkboxes { updateNameHeader() } }
+  }
   var groupMode: EntryGroupMode = .none
   var groupNewestFirst = true, groupFoldersFirst = true
   private(set) var groups: [EntryGroup] = []
@@ -68,13 +76,21 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   var home: URL
   let defaults: UserDefaults
   private var generation = 0, queryGeneration = 0
-  private var addressSubmission = 0
   private var startedAt = Date()
   private var loadTask: Task<DirectorySnapshot, Error>?
   private var queryTask: Task<[FileEntry], Never>?
   private var searchTask: Task<FileSearchResult, Error>?
   private var syncingSortDescriptors = false
   private var syncingSelection = false
+  let selectionManager = SelectionManager()
+  let itemActionsManager = ItemActionsManager()
+  private var selectedRows = IndexSet()
+  private var selectedHiddenEntries = IndexSet()
+  private var selectedNetworkRows = IndexSet()
+  private var selectedHiddenNetwork = false
+  private var selectedBytes: Int64 = 0
+  private var selectedEntryCount: Int { selectedRows.count + selectedHiddenEntries.count }
+  private var projectedFocusRow: Int?
   private var previewURLs: [NSURL] = []
   private var searchActive = false
   private var searchFilters = FileSearchFilters()
@@ -83,7 +99,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   private var isCut = false
   private var clipboardChange = -1
   private var shortcutOverrides: [String: String] = [:]
-  private var toolbarOrder = ["cut", "copy", "paste", "rename", "share", "trash"]
+  private var toolbarOrder = ["cut", "copy", "paste", "rename", "trash"]
   var fileErrorNetworkLocation: (URL) -> Bool? = NativeFileFailure.networkLocation
   var recycleItem: (URL, URL?, NSWindow) async throws -> URL = { try await NativeRecycle.recycle($0, cloudRoot: $1, window: $2) }
   private(set) var detailColumns = DetailColumns()
@@ -119,7 +135,8 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   private var preferencesWork: DispatchWorkItem?
   private var preferenceSnapshot: NSDictionary = [:]
   private var appliedFontSize: CGFloat = 13
-  private var preferredRowHeight: CGFloat { max(compact ? 28 : 36, appliedFontSize + (compact ? 15 : 19)) }
+  private var preferredRowHeight: CGFloat { max(compact ? 28 : 32, appliedFontSize + (compact ? 15 : 19)) }
+  private var detailHeaderHeight: CGFloat { max(32, ExplorerTypography.lineHeight + 8) }
   private(set) var inputNavigation: NativeInputNavigation?
   private static let placesChanged = Notification.Name("NativeExplorerPlacesChanged")
   private var stopped = false
@@ -128,22 +145,21 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   private var refreshWork: DispatchWorkItem?
   private var refreshPending = false
   private(set) var automaticRefreshCount = 0
-  private var keyMonitor: Any?
+  private var inputMonitor: Any?
   private var paletteObserver: NSObjectProtocol?
 
   let table = FileTableView(), collection = FileCollectionView()
-  let tableScroll = NSScrollView(), collectionScroll = NSScrollView()
-  let content = SurfaceView()
+  let content = FilePaneSurface()
+  var fileScroll: NSScrollView { content.scroll }
   lazy var specialView = ExplorerSpecialView(defaults: defaults)
-  let addressBar = ExplorerAddressBar(), searchBox = ExplorerSearchBox()
-  var address: NSTextField { addressBar.field }
+  let addressBar = AddressBand(), searchBox = ExplorerSearchBox()
   var search: NSTextField { searchBox.field }
   let status = label("", size: 12, color: ExplorerPalette.secondary)
   let emptyLabel = label("", size: 15, color: ExplorerPalette.secondary)
   let spinner = NSProgressIndicator()
   let loadingView = ExplorerLoadingView()
   let tabsBar = ExplorerTabBar(), navigationBar = SurfaceView(), commandBar = SurfaceView(), footer = SurfaceView(), sidebar = SidebarContainerView(), pane = SurfaceView()
-  let tabsDocument = SurfaceView(), tabsScroll = NSScrollView(), sidebarScroll = NSScrollView(), sidebarDocument = SurfaceView()
+  let tabsDocument = SurfaceView(), tabsScroll = NSScrollView(), sidebarScroll = ExplorerSidebarScrollView(), sidebarDocument = SurfaceView()
   let errorBar = SurfaceView(), errorLabel = label("", size: 12)
   let errorClose = ExplorerButton(icon: "close"), exitSearch = ExplorerButton(title: NL("退出搜索"))
   let privacySettings = ExplorerButton(title: NL("前往设置"))
@@ -158,18 +174,19 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   let sizeLabel = label(NL("图标大小"), size: 11), sizeValue = label("64", size: 11)
   let sizeSlider = NSSlider(value: 64, minValue: 32, maxValue: 128, target: nil, action: nil)
   private var commands: [String: ExplorerButton] = [:]
-  private let commandTools = SurfaceView(), commandToolsScroll = NSScrollView()
+  private let commandTools = SurfaceView(), commandToolsScroll = ExplorerScrollView()
   private let firstDivider = SurfaceView(), secondDivider = SurfaceView()
   private let byteFormatter = ByteCountFormatter(), dateFormatter = DateFormatter()
   private var detailsPreview: QLPreviewView?
-  private let paneScroll = NSScrollView(), paneBody = SurfaceView()
+  private let paneScroll = ExplorerScrollView(), paneBody = SurfaceView()
   private var paneEntry: FileEntry?
   private var paneReadEntry: FileEntry?
   private var paneReadTask: Task<NativeFilePreview, Error>?
   private var panePreview: (FileEntry, NativeFilePreview)?
   private let typeahead = NativeTypeahead()
 
-  init(initial: URL, defaults: UserDefaults) {
+  init(initial: URL, defaults: UserDefaults, desktop: NativeDesktop? = nil) {
+    self.desktop = desktop
     self.defaults = defaults; places = QuickAccessState(defaults: defaults); tabs = [BrowserTab(history: [initial])]
     home = ProcessInfo.processInfo.environment["EXPLORER_NATIVE_HOME"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser
     super.init(nibName: nil, bundle: nil)
@@ -177,7 +194,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     shortcutOverrides = defaults.dictionary(forKey: "shortcuts") as? [String: String] ?? [:]
     searchFilters = FileSearchFilters(propertyList: defaults.dictionary(forKey: "searchFilters"))
     if let saved = defaults.stringArray(forKey: "toolbar") {
-      let allowed = Set(["cut", "copy", "paste", "rename", "batchRename", "share", "trash", "airdrop", "terminal", "undo", "refresh"])
+      let allowed = Set(["cut", "copy", "paste", "rename", "batchRename", "trash", "airdrop", "terminal", "undo", "refresh"])
       var seen = Set<String>(); toolbarOrder = saved.filter { allowed.contains($0) && seen.insert($0).inserted }
     }
     showHidden = defaults.bool(forKey: "showHidden")
@@ -203,24 +220,55 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     pane.color = ExplorerPalette.sidebar; footer.color = ExplorerPalette.sidebar
     sidebar.rightBorder = true; pane.leftBorder = true; footer.topBorder = true
     status.font = ExplorerTypography.font(ofSize: 12)
-    for scroll in [tabsScroll, sidebarScroll, tableScroll, collectionScroll] { scroll.automaticallyAdjustsContentInsets = false }
+    for scroll in [tabsScroll, sidebarScroll] { scroll.automaticallyAdjustsContentInsets = false }
     tabsScroll.drawsBackground = false; tabsScroll.hasHorizontalScroller = false; tabsScroll.documentView = tabsDocument
     tabsBar.addSubview(tabsScroll); tabsBar.addSubview(addTabButton)
-    addTabButton.onPress = { [weak self] in self?.newTab() }; addTabButton.toolTip = NL("新建标签页 ⌘T")
+    addTabButton.onPress = { [weak self] in self?.newTab() }; addTabButton.toolTip = NL("新建选项卡 ⌘T")
     for item in [backButton, forwardButton, upButton, refreshButton] { navigationBar.addSubview(item) }
+    refreshButton.iconDimension = 14
     navigationBar.addSubview(addressBar); navigationBar.addSubview(searchBox)
     backButton.onPress = { [weak self] in self?.back() }; forwardButton.onPress = { [weak self] in self?.forward() }
     upButton.onPress = { [weak self] in self?.up() }; refreshButton.onPress = { [weak self] in IconLoader.shared.clear(); self?.reload() }
     for (control, tip) in [(backButton, NL("后退 ⌘[")), (forwardButton, NL("前进 ⌘]")), (upButton, NL("向上一级 ⌘↑")), (refreshButton, NL("刷新 ⌘R"))] { control.toolTip = tip }
     addressBar.recentPaths = defaults.stringArray(forKey: "typedPaths") ?? []
-    addressBar.onNavigate = { [weak self] in self?.navigate(to: $0) }; addressBar.onSubmit = { [weak self] in self?.goAddress($0) }
+    addressBar.onHistoryChanged = { [weak self] in self?.defaults.set($0, forKey: "typedPaths") }
+    addressBar.onAddressDestination = { [weak self] in try self?.openAddressDestination($0) }
+    addressBar.onAddressCommand = { [weak self] input in
+      guard let self else { return false }
+      let targetDir = self.directory.isFileURL ? self.directory : self.home
+      if NativeTerminal.isTerminalAlias(input) {
+        self.openTerminal(at: targetDir)
+        return true
+      }
+      if let command = NativeTerminal.extractCommand(from: input, currentDirectory: targetDir, home: self.home) {
+        do {
+          try NativeTerminal.runCommand(command, in: targetDir, selected: self.defaults.string(forKey: NativeTerminal.preferenceKey) ?? "")
+        } catch {
+          self.lastError = error.localizedDescription; self.render()
+        }
+        return true
+      }
+      return false
+    }
     addressBar.labelForPath = { [weak self] in self?.locationLabel($0) ?? $0.lastPathComponent }
-    addressBar.onCopyAddress = { [weak self] value in self?.filePasteboard.clearContents(); self?.filePasteboard.setString(value, forType: .string) }
+    addressBar.onCopyAddress = { [weak self] location, asItem in
+      guard let self else { return }
+      let item = NSPasteboardItem()
+      item.setString(location.isFileURL ? location.path : self.locationLabel(location), forType: .string)
+      if asItem, location.isFileURL { item.setString(location.absoluteString, forType: .fileURL) }
+      self.filePasteboard.clearContents()
+      self.filePasteboard.writeObjects([item])
+    }
     addressBar.onError = { [weak self] error in self?.lastError = self?.errorMessage(error); self?.render() }
     addressBar.onFileDragValidate = { [weak self] info, target in self?.dropOperation(info, target: target, fromTab: true) ?? [] }
     addressBar.onFileDrop = { [weak self] info, target in self?.acceptFiles(info, at: target, fromTab: true) ?? false }
     search.delegate = self; searchBox.onSearch = { [weak self] in self?.performSearch() }; searchBox.onClear = { [weak self] in self?.searchActive = false; self?.reload() }; searchBox.onFilters = { [weak self] in self?.showSearchFilters() }; searchBox.filtersActive = !searchFilters.isDefault
     buildCommands(); buildFileViews()
+    if desktop != nil {
+      root.color = .clear; content.color = .clear; collection.backgroundColors = [.clear]
+      fileScroll.drawsBackground = false; fileScroll.contentView.drawsBackground = false
+      [tabsBar, navigationBar, commandBar, sidebar, pane, footer].forEach { $0.isHidden = true }
+    }
     content.addSubview(specialView); specialView.isHidden = true
     specialView.onNavigate = { [weak self] in self?.navigate(to: $0) }
     specialView.onVolumesChanged = { [weak self] in self?.refreshProviderCloudDrives(force: true); self?.rebuildSidebar() }
@@ -244,7 +292,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     iconViewButton.onPress = { [weak self] in self?.setView(.icons, size: 64) }; iconViewButton.toolTip = NL("大图标视图")
     emptyIcon.imageScaling = .scaleProportionallyUpOrDown; content.addSubview(emptyState); emptyState.addSubview(emptyIcon); emptyState.addSubview(emptyLabel)
     spinner.style = .spinning; spinner.controlSize = .small; spinner.isDisplayedWhenStopped = false; content.addSubview(spinner)
-    content.addSubview(loadingView); loadingView.setAccessibilityLabel(NL("正在读取文件"))
+    content.addSubview(loadingView); loadingView.isHidden = true; loadingView.setAccessibilityLabel(NL("正在读取文件"))
     emptyLabel.alignment = .center
     settingsObserver = NotificationCenter.default.addObserver(forName: Self.placesChanged, object: defaults, queue: .main) { [weak self] _ in
       guard let self, !self.stopped else { return }; self.places = QuickAccessState(defaults: self.defaults); self.rebuildSidebar(); self.refreshVCS(force: true)
@@ -253,7 +301,12 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     preferencesObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: defaults, queue: .main) { [weak self] _ in self?.schedulePreferences() }
     placeMarker.color = ExplorerPalette.accent; placeMarker.isHidden = true
     rebuildTabs(); rebuildSidebar(); layoutChrome(); updateMode(persist: false)
-    keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel]) { [weak self] event in guard let self else { return event }; return self.handleKey(event) }
+    inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel, .flagsChanged, .leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown]) { [weak self] event in
+      guard let self else { return event }
+      if self.handleFileInput(self.selectionManager.HandleInputEvent(event)) { return nil }
+      if event.type == .keyDown || event.type == .scrollWheel { return self.handleKey(event) }
+      return event
+    }
     vcsTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
       guard let self, self.vcsStatus != nil, self.view.window?.isKeyWindow == true, !self.automaticRefreshBlocked else { return }; self.refreshVCS()
     }
@@ -315,7 +368,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     ExplorerTypography.resizeControls(in: view, by: delta)
     if let window = view.window { ExplorerDialogs.refreshTypography(in: window, by: delta) }
     table.rowHeight = preferredRowHeight
-    table.headerView?.frame.size.height = max(36, ExplorerTypography.lineHeight + 8)
+    table.headerView?.frame.size.height = detailHeaderHeight
     collectionLayout.invalidateLayout(); view.needsLayout = true
   }
 
@@ -330,8 +383,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       ("paste", "paste", NL("粘贴 ⌘V"), { [weak self] in self?.pasteFiles() }),
       ("rename", "rename", NL("重命名 F2"), { [weak self] in self?.renameSelected() }),
       ("batchRename", "rename", NL("批量重命名"), { [weak self] in self?.batchRenameSelected() }),
-      ("share", "share", NL("共享"), { [weak self] in self?.shareSelected() }),
-      ("trash", "trash", NL("移到回收站 ⌘⌫"), { [weak self] in self?.trashSelected() }),
+      ("trash", "trash", NL("删除 ⌘⌫"), { [weak self] in self?.trashSelected() }),
       ("airdrop", "airdrop", NL("隔空投送"), { [weak self] in self?.sendAirDrop() }),
       ("terminal", "terminal", NL("在终端中打开"), { [weak self] in self?.openTerminal() }),
       ("undo", "undo", NL("撤销"), { [weak self] in self?.undoFiles() }),
@@ -347,144 +399,245 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     moreButton.onPress = { [weak self] in guard let self else { return }; ExplorerMenu.present(self.moreMenu(), below: self.moreButton) }
     previewButton.onPress = { [weak self] in self?.togglePane("preview") }
   }
+  @discardableResult
+  private func handleFileInput(_ result: SelectionManager.InputResult) -> Bool {
+    switch result {
+    case .ignored: return false
+    case .handled: return true
+    case let .itemAction(input):
+      itemActionsManager.HandleInputEvent(input)
+      return true
+    }
+  }
+
   private func buildFileViews() {
     table.style = .plain; table.floatsGroupRows = false
+    selectionManager.itemsView = content
+    selectionManager.onSelectionChanged = { [weak self] in self?.selectionDidChange(affected: $0) }
+    selectionManager.onGroupClick = { [weak self] in self?.toggleGroup(at: $0) }
+    itemActionsManager.openSelection = { [weak self] in self?.openSelected() }
+    itemActionsManager.showContext = { [weak self] in self?.showContext(at: $0) }
+    itemActionsManager.draggedURLs = { [weak self] in self?.selectedEntries().map(\.url) ?? [] }
+    itemActionsManager.finishedDragging = { [weak self] in self?.finishedDragging($0) }
+    table.selectionManager = selectionManager; collection.selectionManager = selectionManager
+    table.showFileContextMenu = { [weak self] event in
+      guard let self else { return }
+      self.handleFileInput(self.selectionManager.HandleContextMenu(event))
+    }
+    collection.showFileContextMenu = table.showFileContextMenu
     table.isFileRow = { [weak self] in self?.entryIndex(at: $0) != nil }
-    table.onGroupClick = { [weak self] in self?.toggleGroup(at: $0) }
-    collection.isFileRow = table.isFileRow; collection.onGroupClick = table.onGroupClick
+    collection.isFileRow = table.isFileRow
+    collection.listFileName = { [weak self] row in
+      guard let self, let index = self.entryIndex(at: row) else { return nil }
+      return self.displayName(self.entries[index])
+    }
+    collection.listCheckboxesEnabled = { [weak self] in self?.checkboxes == true }
     table.dataSource = self; table.delegate = self; table.rowHeight = preferredRowHeight; table.intercellSpacing = .zero
     table.allowsMultipleSelection = true; table.backgroundColor = ExplorerPalette.surface
     table.columnAutoresizingStyle = .noColumnAutoresizing; table.target = self; table.doubleAction = #selector(openSelected)
     table.setAccessibilityLabel(NL("文件列表"))
-    let header = ExplorerTableHeaderView(frame: NSRect(x: 0, y: 0, width: 900, height: 41))
+    let header = ExplorerTableHeaderView(frame: NSRect(x: 0, y: 0, width: 900, height: detailHeaderHeight))
     header.onMenu = { [weak self] event in
       guard let self, let window = self.view.window else { return }
       ExplorerMenu.show(self.columnMenu(), at: window.convertPoint(toScreen: event.locationInWindow), owner: window)
     }
     table.headerView = header; table.allowsColumnReordering = true; table.allowsColumnResizing = true
-    for (id, title, width) in [("name", NL("名称"), 450.0), ("modified", NL("修改日期"), 165.0), ("created", NL("创建日期"), 165.0), ("kind", NL("类型"), 132.0), ("size", NL("大小"), 100.0)] {
-      let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id)); column.headerCell = ExplorerHeaderCell(textCell: title)
+    for (id, title, width) in [("name", NL("名称"), 450.0), ("modified", NL("修改日期"), 165.0), ("created", NL("创建日期"), 165.0), ("added", NL("添加日期"), 165.0), ("kind", NL("类型"), 132.0), ("size", NL("大小"), 100.0)] {
+      let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
+      let headerCell = ExplorerHeaderCell(textCell: title)
+      headerCell.alignment = id == "size" ? .right : .left
+      column.headerCell = headerCell
       column.width = width; column.minWidth = DetailColumns.minimumWidth(id); column.maxWidth = 2000; column.sortDescriptorPrototype = NSSortDescriptor(key: id, ascending: true); table.addTableColumn(column)
     }
-    tableScroll.documentView = table; tableScroll.hasVerticalScroller = true; tableScroll.hasHorizontalScroller = true; tableScroll.autohidesScrollers = true; tableScroll.backgroundColor = ExplorerPalette.surface; content.addSubview(tableScroll)
+    updateNameHeader()
     collection.collectionViewLayout = collectionLayout; collection.isSelectable = true; collection.allowsMultipleSelection = true
     collection.backgroundColors = [ExplorerPalette.surface]; collection.dataSource = self; collection.delegate = self
     collection.register(ExplorerGroupItem.self, forItemWithIdentifier: NSUserInterfaceItemIdentifier("group"))
     collection.register(IconItem.self, forItemWithIdentifier: NSUserInterfaceItemIdentifier("file")); collection.setAccessibilityLabel(NL("文件图标"))
-    collectionScroll.documentView = collection; collectionScroll.hasVerticalScroller = true; collectionScroll.hasHorizontalScroller = true; collectionScroll.autohidesScrollers = true; content.addSubview(collectionScroll)
-    table.registerForDraggedTypes([.fileURL]); collection.registerForDraggedTypes([.fileURL])
+    content.install(mode == .details ? table : collection)
+    let dropTypes = [.fileURL] + ArchiveDrag.dropTypes
+    table.registerForDraggedTypes(dropTypes); collection.registerForDraggedTypes(dropTypes)
     table.setDraggingSourceOperationMask([.copy, .move], forLocal: true); table.setDraggingSourceOperationMask([.copy, .move], forLocal: false)
     collection.setDraggingSourceOperationMask([.copy, .move], forLocal: true); collection.setDraggingSourceOperationMask([.copy, .move], forLocal: false)
-    table.openSelection = { [weak self] in self?.openSelected() }; collection.openSelection = table.openSelection
     table.previewSelection = { [weak self] in self?.previewSelected() }; collection.previewSelection = table.previewSelection
     table.renameSelection = { [weak self] in self?.renameSelected() }; collection.renameSelection = table.renameSelection
     table.trashSelection = { [weak self] in self?.trashSelected() }; collection.trashSelection = table.trashSelection
-    table.showContext = { [weak self] in self?.showContext($0) }; collection.showContext = table.showContext
     table.onTypeahead = { [weak self] in self?.handleTypeahead($0) ?? false }; collection.onTypeahead = table.onTypeahead
+  }
+
+  private func updateNameHeader() {
+    guard let header = table.tableColumn(withIdentifier: .init("name"))?.headerCell as? ExplorerHeaderCell else { return }
+    header.textLeading = NameCell.textLeading(checkboxes: checkboxes)
+    table.headerView?.needsDisplay = true
   }
 
   func layoutChrome() {
     if let window = view.window { TrafficLightAlignment.apply(to: window) }
+    if desktop != nil { layoutDesktop(); return }
     let width = view.bounds.width, height = view.bounds.height
     let sidebarWidth: CGFloat = navigationPane ? (width <= 900 ? 175 : width <= 1100 ? 185 : 208) : 0
     let paneWidth: CGFloat = paneMode.isEmpty ? 0 : (width <= 900 ? 242 : 276)
-    tabsBar.frame = NSRect(x: 0, y: 0, width: width, height: 48)
-    navigationBar.frame = NSRect(x: 0, y: 48, width: width, height: 61)
-    commandBar.frame = NSRect(x: 0, y: 109, width: width, height: 57)
-    let footerHeight = max(30, ExplorerTypography.lineHeight + 14)
+    let tabSize = ExplorerTabView.size
+    let tabTopInset: CGFloat = 8
+    tabsBar.frame = NSRect(x: 0, y: 0, width: width, height: tabTopInset + tabSize.height)
+    navigationBar.frame = NSRect(x: 0, y: tabsBar.frame.maxY, width: width, height: 48)
+    commandBar.frame = NSRect(x: 0, y: navigationBar.frame.maxY, width: width, height: 48)
+    let bodyTop = commandBar.frame.maxY
+    let footerHeight = max(25, ExplorerTypography.lineHeight + 7)
     footer.frame = NSRect(x: 0, y: height - footerHeight, width: width, height: footerHeight)
-    let bodyHeight = max(0, height - 166 - footerHeight), errorHeight: CGFloat = lastError == nil && !searchActive ? 0 : 35
-    sidebar.frame = NSRect(x: 0, y: 166, width: sidebarWidth, height: bodyHeight); sidebar.isHidden = !navigationPane; sidebarScroll.frame = sidebar.bounds
-    sidebarDocument.frame.size.width = sidebarWidth; layoutSidebarRows()
-    content.frame = NSRect(x: sidebarWidth, y: 166 + errorHeight, width: max(0, width - sidebarWidth - paneWidth), height: bodyHeight - errorHeight)
-    errorBar.frame = NSRect(x: sidebarWidth, y: 166, width: width - sidebarWidth - paneWidth, height: errorHeight); errorBar.isHidden = errorHeight == 0
+    let bodyHeight = max(0, height - bodyTop - footerHeight), errorHeight: CGFloat = lastError == nil && !searchActive ? 0 : 35
+    sidebar.frame = NSRect(x: 0, y: bodyTop, width: sidebarWidth, height: bodyHeight); sidebar.isHidden = !navigationPane
+    sidebarScroll.frame = NSRect(x: 0, y: 0, width: max(0, sidebarWidth - 1), height: bodyHeight)
+    layoutSidebarRows()
+    content.frame = NSRect(x: sidebarWidth, y: bodyTop + errorHeight, width: max(0, width - sidebarWidth - paneWidth), height: bodyHeight - errorHeight)
+    errorBar.frame = NSRect(x: sidebarWidth, y: bodyTop, width: width - sidebarWidth - paneWidth, height: errorHeight); errorBar.isHidden = errorHeight == 0
     errorLabel.frame = NSRect(x: 16, y: 9, width: max(0, errorBar.bounds.width - (privacySettings.isHidden ? 110 : 150)), height: 18)
     errorClose.frame = NSRect(x: errorBar.bounds.width - 35, y: 4, width: 27, height: 27)
     privacySettings.frame = NSRect(x: errorBar.bounds.width - 128, y: 4, width: 88, height: 27)
     exitSearch.frame = NSRect(x: errorBar.bounds.width - 91, y: 4, width: 80, height: 27)
-    pane.frame = NSRect(x: width - paneWidth, y: 166, width: paneWidth, height: bodyHeight); pane.isHidden = paneMode.isEmpty
-    let tabsWidth = min(CGFloat(tabs.count) * 218, width - 210)
-    tabsScroll.frame = NSRect(x: 94, y: 12, width: max(0, tabsWidth), height: 36)
-    tabsDocument.frame.size = NSSize(width: CGFloat(tabs.count) * 218, height: 36)
-    addTabButton.frame = NSRect(x: 94 + tabsWidth + 8, y: 15, width: 32, height: 30)
+    pane.frame = NSRect(x: width - paneWidth, y: bodyTop, width: paneWidth, height: bodyHeight); pane.isHidden = paneMode.isEmpty
+    let tabDocumentWidth = tabs.isEmpty ? 0 : CGFloat(tabs.count - 1) * ExplorerTabView.bodyWidth + tabSize.width
+    let tabsWidth = min(tabDocumentWidth, max(0, width - 210))
+    tabsScroll.frame = NSRect(x: 94, y: tabTopInset, width: tabsWidth, height: tabSize.height)
+    tabsDocument.frame.size = NSSize(width: tabDocumentWidth, height: tabSize.height)
+    let addTabHeight: CGFloat = 24
+    addTabButton.frame = NSRect(x: tabsScroll.frame.maxX + 8, y: tabsScroll.frame.midY - addTabHeight / 2, width: 32, height: addTabHeight)
     let navGap: CGFloat = width <= 900 ? 8 : 14, left: CGFloat = width <= 900 ? 10 : 14
     let historyGap: CGFloat = width <= 900 ? 3 : 9
+    let navButtonHeight: CGFloat = 34
+    let navButtonY = navigationBar.bounds.midY - navButtonHeight / 2
     var x = left
-    for control in [backButton, forwardButton, upButton, refreshButton] { control.frame = NSRect(x: x, y: 13, width: 30, height: 34); x += 30 + historyGap }
+    for control in [backButton, forwardButton, upButton, refreshButton] { control.frame = NSRect(x: x, y: navButtonY, width: 30, height: navButtonHeight); x += 30 + historyGap }
     x += navGap - historyGap
     let searchWidth: CGFloat = width <= 900 ? 182 : width <= 1100 ? 200 : 245
-    searchBox.frame = NSRect(x: width - 18 - searchWidth, y: 13, width: searchWidth, height: 35)
-    addressBar.frame = NSRect(x: x, y: 13, width: max(100, searchBox.frame.minX - navGap - x), height: 35)
+    let fieldHeight: CGFloat = 35
+    let fieldY = navigationBar.bounds.midY - fieldHeight / 2
+    searchBox.frame = NSRect(x: width - 18 - searchWidth, y: fieldY, width: searchWidth, height: fieldHeight)
+    addressBar.frame = NSRect(x: x, y: fieldY, width: max(100, searchBox.frame.minX - navGap - x), height: fieldHeight)
     let gap: CGFloat = width <= 900 ? 4 : width <= 1100 ? 6 : 10
     x = width <= 900 ? 12 : 17
     let newWidth = max(90, newButton.intrinsicContentSize.width), menuWidth = max(90, sortButton.intrinsicContentSize.width, viewButton.intrinsicContentSize.width)
-    newButton.frame = NSRect(x: x, y: 11, width: newWidth, height: 34); x += newWidth + gap
     previewButton.title = width <= 900 ? "" : NL("预览")
-    let previewWidth = width <= 900 ? 35 : max(90, ceil(previewButton.intrinsicContentSize.width) + 4)
+    let previewWidth = width <= 900 ? 35 : max(73, ceil(previewButton.intrinsicContentSize.width) + 4)
+    let toolsX = x + newWidth + 2 * gap + 1
+    let fullWidth = max(0, CGFloat(toolbarOrder.count * 45 - 10))
+    let groupWidth = min(fullWidth, max(35, width - toolsX - (2 * gap + 1 + menuWidth + gap + menuWidth + gap + 35 + gap + previewWidth + 17)))
+    let trackHeight = fullWidth > groupWidth ? ExplorerScroller.thickness : 0
+    let commandButtonHeight: CGFloat = 34
+    let commandY = commandBar.bounds.midY - (commandButtonHeight + trackHeight) / 2
+    let dividerY = commandY + (commandButtonHeight - 20) / 2
+    newButton.frame = NSRect(x: x, y: commandY, width: newWidth, height: commandButtonHeight); x += newWidth + gap
     for (key, button) in commands { button.isHidden = !toolbarOrder.contains(key) }
     firstDivider.isHidden = toolbarOrder.isEmpty; secondDivider.isHidden = toolbarOrder.isEmpty; commandToolsScroll.isHidden = toolbarOrder.isEmpty
     if !toolbarOrder.isEmpty {
-      firstDivider.frame = NSRect(x: x, y: 18, width: 1, height: 20); x += 1 + gap
-      let fullWidth = CGFloat(toolbarOrder.count * 45 - 10)
-      let groupWidth = min(fullWidth, max(35, width - x - (2 * gap + 1 + menuWidth + gap + menuWidth + gap + 35 + gap + previewWidth + (width <= 900 ? 12 : 17))))
-      commandToolsScroll.frame = NSRect(x: x, y: 11, width: groupWidth, height: 34); commandTools.frame = NSRect(x: 0, y: 0, width: fullWidth, height: 34)
-      for (index, key) in toolbarOrder.enumerated() { commands[key]?.frame = NSRect(x: CGFloat(index) * 45, y: 0, width: 35, height: 34) }
-      x += groupWidth + gap; secondDivider.frame = NSRect(x: x, y: 18, width: 1, height: 20); x += 1 + gap
+      firstDivider.frame = NSRect(x: x, y: dividerY, width: 1, height: 20)
+      commandToolsScroll.frame = NSRect(x: toolsX, y: commandY, width: groupWidth, height: commandButtonHeight + trackHeight)
+      commandTools.frame = NSRect(x: 0, y: 0, width: fullWidth, height: commandButtonHeight)
+      for (index, key) in toolbarOrder.enumerated() { commands[key]?.frame = NSRect(x: CGFloat(index) * 45, y: 0, width: 35, height: commandButtonHeight) }
+      x = toolsX + groupWidth + gap; secondDivider.frame = NSRect(x: x, y: dividerY, width: 1, height: 20); x += 1 + gap
     }
-    sortButton.frame = NSRect(x: x, y: 11, width: menuWidth, height: 34); x += menuWidth + gap
-    viewButton.frame = NSRect(x: x, y: 11, width: menuWidth, height: 34); x += menuWidth + gap
-    moreButton.frame = NSRect(x: x, y: 11, width: 35, height: 34)
-    previewButton.frame = NSRect(x: width - (width <= 900 ? 47 : previewWidth + 17), y: 11, width: previewWidth, height: 34)
+    sortButton.frame = NSRect(x: x, y: commandY, width: menuWidth, height: commandButtonHeight); x += menuWidth + gap
+    viewButton.frame = NSRect(x: x, y: commandY, width: menuWidth, height: commandButtonHeight); x += menuWidth + gap
+    moreButton.frame = NSRect(x: x, y: commandY, width: 35, height: commandButtonHeight)
+    previewButton.frame = NSRect(x: width - (width <= 900 ? 47 : previewWidth + 17), y: commandY, width: previewWidth, height: commandButtonHeight)
     specialView.frame = content.bounds; loadingView.frame = content.bounds
-    tableScroll.frame = NSRect(x: 14, y: 0, width: max(0, content.bounds.width - 38), height: content.bounds.height)
-    collectionScroll.frame = content.bounds
-    collectionLayout.invalidateLayout(); collectionLayout.prepare()
-    collection.frame.size = collectionLayout.collectionViewContentSize
-    let available = max(0, tableScroll.contentView.bounds.width)
+    content.layoutViewport(filesVisible: !fileScroll.isHidden && specialView.isHidden && !entries.isEmpty) {
+      if mode == .details {
+        layoutDetailColumns(windowWidth: width)
+        table.tile()
+      } else {
+        collectionLayout.invalidateLayout(); collectionLayout.prepare()
+        collection.frame.size = collectionLayout.collectionViewContentSize
+      }
+    }
+    if mode != .details { layoutDetailColumns(windowWidth: width) }
+    emptyState.frame = content.bounds
+    emptyIcon.frame = NSRect(x: (content.bounds.width - 68) / 2, y: max(40, content.bounds.height * 0.35 - 60), width: 68, height: 68)
+    emptyLabel.frame = NSRect(x: 20, y: emptyIcon.frame.maxY + 18, width: content.bounds.width - 40, height: 24)
+    spinner.frame = NSRect(x: (content.bounds.width - 16) / 2, y: emptyIcon.frame.minY, width: 16, height: 16)
+    let footerContent = NSRect(x: 0, y: 1, width: width, height: footerHeight - 1)
+    func layoutStatusLabel(_ label: NSTextField, x: CGFloat, width: CGFloat) {
+      let height = label.intrinsicContentSize.height
+      label.frame = NSRect(x: x, y: footerContent.midY - height / 2, width: width, height: height)
+    }
+    layoutStatusLabel(status, x: 22, width: max(100, width - 360))
+    iconViewButton.frame = NSRect(x: width - 36, y: footerContent.minY, width: 30, height: footerContent.height)
+    detailViewButton.frame = NSRect(x: width - 68, y: footerContent.minY, width: 30, height: footerContent.height)
+    layoutStatusLabel(sizeValue, x: width - 100, width: 27)
+    layoutStatusLabel(sizeLabel, x: width - 267, width: 52)
+    let sliderHeight: CGFloat = 18
+    sizeSlider.frame = NSRect(x: width - 210, y: footerContent.midY - sliderHeight / 2, width: 100, height: sliderHeight)
+    for item in [sizeValue, sizeSlider, sizeLabel] { item.isHidden = mode != .icons }
+    layoutPane()
+  }
+
+  private func layoutDetailColumns(windowWidth width: CGFloat) {
+    let insets = FilePaneSurface.detailsInsets
+    let available = max(0, fileScroll.contentSize.width - insets.left - insets.right)
     let dateWidth: CGFloat = width <= 900 ? 150 : width <= 1100 ? 153 : 165
-    let metadata: [String: CGFloat] = ["modified": dateWidth, "created": dateWidth, "kind": width <= 1100 ? 110 : 132, "size": width <= 900 ? 80 : width <= 1100 ? 85 : 100]
-    var hidden = Set<String>()
-    if width <= 900 { hidden.insert("kind") }
-    if paneWidth > 0 && width <= 1100 { hidden.formUnion(["kind", "size"]) }
-    if paneWidth > 0 && width <= 900 { hidden.insert("modified") }
-    let existingWidth = metadata.filter { $0.key != "created" && !hidden.contains($0.key) }.values.reduce(0, +)
-    // Keep the established columns and a readable filename before adding a second date.
-    if hidden.contains("modified") || available - existingWidth - dateWidth < 250 { hidden.insert("created") }
-    let used = metadata.filter { !hidden.contains($0.key) }.values.reduce(0, +)
+    let metadata: [String: CGFloat] = ["modified": dateWidth, "created": dateWidth, "added": dateWidth, "kind": width <= 1100 ? 110 : 132, "size": width <= 900 ? 80 : width <= 1100 ? 85 : 100]
+    let used = metadata.filter { detailColumns.visible.contains($0.key) }.values.reduce(0, +)
     syncingColumns = true
     for (index, id) in detailColumns.order.enumerated() {
       if let old = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == id }), old != index { table.moveColumn(old, toColumn: index) }
     }
     for column in table.tableColumns {
       let id = column.identifier.rawValue
-      column.isHidden = detailColumns.automatic ? hidden.contains(id) : !detailColumns.visible.contains(id)
-      column.width = detailColumns.automatic ? (id == "name" ? max(150, available - used) : metadata[id] ?? 100) : detailColumns.widths[id] ?? 100
+      column.isHidden = !detailColumns.visible.contains(id)
+      column.width = detailColumns.automatic ? (id == "name" ? max(column.minWidth, available - used) : metadata[id] ?? 100) : detailColumns.widths[id] ?? 100
     }
     syncingColumns = false
-    emptyState.frame = content.bounds
-    emptyIcon.frame = NSRect(x: (content.bounds.width - 68) / 2, y: max(40, content.bounds.height * 0.35 - 60), width: 68, height: 68)
-    emptyLabel.frame = NSRect(x: 20, y: emptyIcon.frame.maxY + 18, width: content.bounds.width - 40, height: 24)
-    spinner.frame = NSRect(x: (content.bounds.width - 16) / 2, y: emptyIcon.frame.minY, width: 16, height: 16)
-    status.frame = NSRect(x: 22, y: 7, width: max(100, width - 360), height: max(17, ExplorerTypography.lineHeight))
-    iconViewButton.frame = NSRect(x: width - 36, y: 1, width: 30, height: 28); detailViewButton.frame = NSRect(x: width - 68, y: 1, width: 30, height: 28)
-    sizeValue.frame = NSRect(x: width - 100, y: 7, width: 27, height: 17); sizeSlider.frame = NSRect(x: width - 210, y: 6, width: 100, height: 18); sizeLabel.frame = NSRect(x: width - 267, y: 7, width: 52, height: 17)
-    for item in [sizeValue, sizeSlider, sizeLabel] { item.isHidden = mode != .icons }
-    layoutPane()
+  }
+
+  private func layoutDesktop() {
+    let width = view.bounds.width, height = view.bounds.height
+    let banner: CGFloat = lastError == nil ? 0 : 35
+    content.frame = NSRect(x: 0, y: banner, width: width, height: max(0, height - banner))
+    errorBar.frame = NSRect(x: 0, y: 0, width: width, height: banner); errorBar.isHidden = banner == 0
+    errorLabel.frame = NSRect(x: 16, y: 9, width: max(0, width - 160), height: 18)
+    errorClose.frame = NSRect(x: width - 35, y: 4, width: 27, height: 27)
+    privacySettings.frame = NSRect(x: width - 128, y: 4, width: 88, height: 27)
+    content.layoutViewport(filesVisible: !entries.isEmpty) {
+      collectionLayout.invalidateLayout(); collectionLayout.prepare()
+      collection.frame.size = collectionLayout.collectionViewContentSize
+    }
   }
 
   func rebuildTabs() {
     tabsDocument.subviews.forEach { $0.removeFromSuperview() }
+    var previousItem: ExplorerTabView?
     for (index, tab) in tabs.enumerated() {
       let id = tab.id
-      let item = ExplorerTabView(title: locationLabel(tab.directory), active: index == activeTab, onSelect: { [weak self] in guard let self, let index = self.tabs.firstIndex(where: { $0.id == id }) else { return }; self.switchTab(to: index) }, onClose: { [weak self] in guard let self, let index = self.tabs.firstIndex(where: { $0.id == id }) else { return }; self.closeTab(at: index) })
+      let item = ExplorerTabView()
+      item.header = locationLabel(tab.directory)
+      item.isSelected = index == activeTab
+      item.previousTab = previousItem
+      previousItem?.nextTab = item
+      previousItem = item
+      item.onSelect = { [weak self] in
+        guard let self, let index = self.tabs.firstIndex(where: { $0.id == id }) else { return }
+        self.switchTab(to: index)
+      }
+      item.onClose = { [weak self] in
+        guard let self, let index = self.tabs.firstIndex(where: { $0.id == id }) else { return }
+        self.closeTab(at: index)
+      }
       item.onDragValidate = { [weak self] info in self?.dropOperation(info, target: tab.directory, fromTab: true) ?? [] }
       item.onDrop = { [weak self] info in self?.acceptFiles(info, at: tab.directory, fromTab: true) ?? false }
       item.canDetach = { [weak self] in self?.canDetachTab == true }
       item.onDetach = { [weak self] point in self?.detachTab(id: id, at: point) ?? false }
-      if tab.directory.deletingLastPathComponent().path == home.path || tab.directory.path == "/Applications" { item.badgeName = ["Applications": "applications", "Desktop": "desktop", "Documents": "document", "Downloads": "download", "Pictures": "image", "Music": "music", "Movies": "video"][tab.directory.lastPathComponent] }
-      if tab.directory.scheme == "explorer" { item.locationIcon = tab.directory.host == "computer" ? "computer" : tab.directory.host }
-      if tab.directory == home.appendingPathComponent(".Trash") { item.locationIcon = "trash" }
-      item.frame = NSRect(x: CGFloat(index) * 218, y: 0, width: 214, height: 36); tabsDocument.addSubview(item)
+      let badge: String?
+      if tab.directory.deletingLastPathComponent().path == home.path || tab.directory.path == "/Applications" {
+        badge = ["Applications": "applications", "Desktop": "desktop", "Documents": "document",
+                 "Downloads": "download", "Pictures": "image", "Music": "music", "Movies": "video"][tab.directory.lastPathComponent]
+      } else {
+        badge = nil
+      }
+      let locationIcon = tab.directory == home.appendingPathComponent(".Trash") ? "trash"
+        : tab.directory.scheme == "explorer" ? tab.directory.host : nil
+      item.iconSource = { ExplorerTabView.makeLocationIcon(named: locationIcon, badge: badge) }
+      item.frame = NSRect(origin: NSPoint(x: CGFloat(index) * ExplorerTabView.bodyWidth, y: 0), size: ExplorerTabView.size)
+      tabsDocument.addSubview(item)
     }
     view.needsLayout = true
   }
@@ -555,6 +708,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     refreshProviderCloudDrives()
     let scroll = sidebarScroll.contentView.bounds.origin
     sidebarDocument.subviews.forEach { $0.removeFromSuperview() }; sidebarRows = []; placeRows = []
+    let rowHeight = max(32, ExplorerTypography.rowHeight)
     var y: CGFloat = 10
     func divider() { let line = SurfaceView(frame: NSRect(x: 20, y: y + 10, width: max(0, sidebar.bounds.width - 40), height: 1)); line.color = ExplorerPalette.border; line.identifier = NSUserInterfaceItemIdentifier("divider"); sidebarDocument.addSubview(line); y += 21 }
     func row(_ title: String, _ url: URL, _ icon: String, level: Int = 0, pinned: Bool = false, canEject: Bool = false) {
@@ -569,7 +723,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       item.onDragUpdate = { [weak self, weak item] info, localY in self?.sidebarDrag(info, target: url, row: item, y: localY, pinned: pinned) ?? [] }
       item.onDrop = { [weak self, weak item] info, localY in self?.sidebarDrop(info, target: url, row: item, y: localY, pinned: pinned) ?? false }
       item.onDragExit = { [weak self] in self?.placeMarker.isHidden = true }
-      item.tint = ExplorerPalette.place(icon); item.frame = NSRect(x: 8, y: y, width: max(0, sidebar.bounds.width - 16), height: max(36, ExplorerTypography.rowHeight)); y += max(36, ExplorerTypography.rowHeight)
+      item.tint = ExplorerPalette.place(icon); item.frame = NSRect(x: 8, y: y, width: max(0, sidebar.bounds.width - 16), height: rowHeight); y += rowHeight
       item.toolTip = url.path; sidebarDocument.addSubview(item); sidebarRows.append((url, item))
       if expanded.contains(url.path) {
         if let error = folderErrors[url.path] {
@@ -599,9 +753,10 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     for drive in providerCloudDrives { row(drive.name, drive.url, "cloud") }
     row(NL("回收站"), URL(string: "explorer://trash")!, "trash")
     for (title, icon) in [(NL("隔空投送"), "airdrop"), (NL("网络"), "network")] { row(title, URL(string: "explorer://\(icon)")!, icon) }
-    sidebarDocument.frame.size = NSSize(width: sidebar.bounds.width, height: y + 8)
+    sidebarDocument.frame.size.height = y + 8
     placeMarker.identifier = NSUserInterfaceItemIdentifier("marker"); placeMarker.isHidden = true; sidebarDocument.addSubview(placeMarker)
     sidebarScroll.contentView.scroll(to: NSPoint(x: 0, y: min(scroll.y, max(0, y + 8 - sidebarScroll.contentSize.height)))); sidebarScroll.reflectScrolledClipView(sidebarScroll.contentView)
+    layoutSidebarRows()
   }
   func updateSidebarHover() {
     guard let window = view.window, window.isKeyWindow else {
@@ -629,7 +784,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   }
   private func sidebarMenu(_ url: URL, canEject: Bool, event: NSEvent) {
     guard let window = view.window else { return }
-    var items = [ExplorerMenuItem(title: NL("在新标签页中打开"), icon: "plus", action: { [weak self] in self?.openTab(at: url) })]
+    var items = [ExplorerMenuItem(title: NL("在新选项卡中打开"), icon: "plus", action: { [weak self] in self?.openTab(at: url) })]
     if url.isFileURL {
       items.append(ExplorerMenuItem(title: NL("在此处打开终端"), icon: "terminal", action: { [weak self] in self?.openTerminal(at: url) }))
       if !isCloudLocation(url) && !url.pathComponents.contains(".Trash") && !url.pathComponents.contains(".Trashes") {
@@ -662,12 +817,12 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     if target.absoluteString == "explorer://airdrop", info.draggingPasteboard.availableType(from: [ExplorerSidebarRow.placeType]) == nil, info.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) { return .copy }
     if let index = sidebarInsertion(info, target: target, y: y, pinned: pinned), let place = placeRows.first(where: { $0.0.path == target.path }) {
       let after = index > (pinnedPaths.firstIndex(of: target.path) ?? 0)
-      placeMarker.frame = NSRect(x: 16, y: (after ? place.2 : row.frame.minY) - 1, width: max(0, sidebar.bounds.width - 32), height: 2); placeMarker.isHidden = false
+      placeMarker.frame = NSRect(x: 16, y: (after ? place.2 : row.frame.minY) - 1, width: max(0, sidebarDocument.bounds.width - 32), height: 2); placeMarker.isHidden = false
       return info.draggingPasteboard.availableType(from: [ExplorerSidebarRow.placeType]) != nil ? .move : .copy
     }
-    guard info.draggingPasteboard.availableType(from: [ExplorerSidebarRow.placeType]) == nil, target.isFileURL, !target.pathComponents.contains(".Trash"), !target.pathComponents.contains(".Trashes"),
-      info.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) else { return [] }
-    return NSEvent.modifierFlags.contains(.option) || !info.draggingSourceOperationMask.contains(.move) ? .copy : .move
+    guard info.draggingPasteboard.availableType(from: [ExplorerSidebarRow.placeType]) == nil,
+          !target.pathComponents.contains(".Trash") else { return [] }
+    return dropOperation(info, target: target, fromTab: true)
   }
   private func sidebarDrop(_ info: NSDraggingInfo, target: URL, row: ExplorerSidebarRow?, y: CGFloat, pinned: Bool) -> Bool {
     let operation = sidebarDrag(info, target: target, row: row, y: y, pinned: pinned)
@@ -678,15 +833,23 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
       Task { @MainActor [weak self] in _ = await self?.pinFolders(urls, at: index) }; return !urls.isEmpty
     }
-    let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-    guard !urls.isEmpty else { return false }
     if target.absoluteString == "explorer://airdrop" {
+      let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+      guard !urls.isEmpty else { return false }
       guard let service = NSSharingService(named: .sendViaAirDrop), service.canPerform(withItems: urls) else { operationError = NL("隔空投送不可用"); render(); return false }
       service.perform(withItems: urls); return true
     }
-    runTransferOperation { control in FileActions.transfer(urls, to: target, move: operation == .move, control: control) }; return true
+    return acceptFiles(info, at: target, fromTab: true)
   }
-  private func layoutSidebarRows() { for item in sidebarDocument.subviews { item.frame.size.width = max(0, sidebar.bounds.width - (item.identifier?.rawValue == "divider" ? 40 : 16)) } }
+  private func layoutSidebarRows() {
+    let width = sidebarScroll.contentSize.width
+    let reservedWidth = max(0, sidebarScroll.bounds.width - width)
+    sidebarDocument.frame.size.width = width
+    for item in sidebarDocument.subviews where item !== placeMarker {
+      let rightInset: CGFloat = item is ExplorerSidebarRow ? 8 : item.identifier?.rawValue == "divider" ? 20 : 12
+      item.frame.size.width = max(0, width - item.frame.minX - max(0, rightInset - reservedWidth))
+    }
+  }
   private func toggleFolder(_ url: URL) {
     if expanded.contains(url.path) { expanded.remove(url.path); rebuildSidebar(); return }
     expanded.insert(url.path); readFolderChildren(url)
@@ -714,8 +877,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   }
   private func rememberLocationState() {
     guard isViewLoaded, !loading, !searchActive, pendingLocationState == nil, lastError == nil, snapshot.map({ sameLocation($0.directory, directory) }) == true else { return }
-    let scroll = mode == .details ? tableScroll : collectionScroll
-    let origin = scroll.contentView.bounds.origin
+    let origin = fileScroll.contentView.bounds.origin
     let first: Int?
     if mode == .details {
       let rows = table.rows(in: table.visibleRect)
@@ -723,7 +885,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     } else {
       first = collectionLayout.layoutAttributesForElements(in: collection.visibleRect).compactMap { $0.indexPath.flatMap { entryIndex(at: $0.item) } }.first
     }
-    var state = BrowserLocationState(selection: selectedPaths, origin: origin, layout: locationLayout)
+    var state = BrowserLocationState(selection: selectionManager.state, origin: origin, layout: locationLayout)
     if let first, let frame = itemFrame(first) { state.anchor = entries[first].id; state.anchorOffset = NSPoint(x: frame.minX - origin.x, y: frame.minY - origin.y) }
     let current = tabs[activeTab].index
     tabs[activeTab].locationStates[current] = state
@@ -733,7 +895,8 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     }
   }
   private func prepareLocationState(_ state: BrowserLocationState) {
-    pendingLocationState = state; selectedPaths = state.selection
+    pendingLocationState = state
+    selectionManager.restoreSelection(state.selection)
   }
   private func childLocation(from source: URL, in parent: URL) -> URL? {
     guard source.isFileURL, parent.isFileURL, source != parent else { return nil }
@@ -746,7 +909,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     guard tabs[activeTab].history.indices.contains(next) else { return }
     let source = directory; rememberLocationState(); tabs[activeTab].index = next
     var state = tabs[activeTab].locationStates[next] ?? BrowserLocationState()
-    if let child = childLocation(from: source, in: directory) { state.selection = [child.path]; state.revealPath = child.path }
+    if let child = childLocation(from: source, in: directory) { state.requestedPaths = [child.path]; state.revealPath = child.path }
     prepareLocationState(state)
     search.stringValue = ""; searchActive = false; restoreView(directory, touch: true); reload()
   }
@@ -754,22 +917,20 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     guard let state = pendingLocationState, !loading else { return }
     pendingLocationState = nil
     view.layoutSubtreeIfNeeded(); collection.layoutSubtreeIfNeeded()
-    let scroll = mode == .details ? tableScroll : collectionScroll
     // The table's pinned header occupies the negative part of the clip coordinates.
     let top = mode == .details ? -(table.headerView?.frame.height ?? 0) : 0
-    var point = state.layout == locationLayout ? state.origin : NSPoint(x: 0, y: top)
+    var point = state.layout == locationLayout ? state.origin : NSPoint(x: -fileScroll.contentInsets.left, y: top)
     if state.layout == locationLayout, let anchor = state.anchor, let index = entries.firstIndex(where: { $0.id == anchor }), let frame = itemFrame(index) {
       point = NSPoint(x: frame.minX - state.anchorOffset.x, y: frame.minY - state.anchorOffset.y)
     }
-    if let document = scroll.documentView {
-      point.x = min(max(0, point.x), max(0, document.bounds.width - scroll.contentSize.width))
-      point.y = min(max(top, point.y), max(top, document.bounds.height - scroll.contentSize.height))
-      scroll.contentView.scroll(to: point); scroll.reflectScrolledClipView(scroll.contentView)
-      if let path = state.revealPath, let index = entries.firstIndex(where: { $0.id == path }), let frame = itemFrame(index), !scroll.contentView.bounds.contains(frame) { document.scrollToVisible(frame) }
+    if let document = fileScroll.documentView {
+      content.scrollTo(point)
+      if let path = state.revealPath, let index = entries.firstIndex(where: { $0.id == path }), let frame = itemFrame(index), !fileScroll.contentView.bounds.contains(frame) { document.scrollToVisible(frame) }
     }
   }
 
   func navigate(to url: URL, addHistory: Bool = true) {
+    if let desktop { desktop.openFolder(url); return }
     let target = url.standardizedFileURL
     let source = directory
     if addHistory && !sameLocation(target, source) {
@@ -777,7 +938,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       var state = BrowserLocationState()
       if let child = childLocation(from: source, in: target) {
         if let previous = tabs[activeTab].history.indices.reversed().first(where: { sameLocation(tabs[activeTab].history[$0], target) && tabs[activeTab].locationStates[$0] != nil }) { state = tabs[activeTab].locationStates[previous]! }
-        state.selection = [child.path]; state.revealPath = child.path
+        state.requestedPaths = [child.path]; state.revealPath = child.path
       }
       let end = tabs[activeTab].index
       tabs[activeTab].history = Array(tabs[activeTab].history.prefix(end + 1)) + [target]
@@ -793,7 +954,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     if pendingLocationState == nil {
       rememberLocationState()
       var state = tabs[activeTab].locationStates[tabs[activeTab].index] ?? BrowserLocationState()
-      state.selection = selectedPaths
+      state.selection = selectionManager.state
       prepareLocationState(state)
     }
     automaticRead?.cancel(); automaticRead = nil; refreshWork?.cancel(); refreshWork = nil; refreshPending = false
@@ -804,11 +965,13 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     ExplorerMenu.dismiss(); generation += 1; queryGeneration += 1; loadTask?.cancel(); queryTask?.cancel(); searchTask?.cancel()
     vcsStatus = nil; vcsGeneration += 1; vcsTask?.cancel(); vcsPendingRefresh = nil
     let token = generation, target = directory
-    let keepContents = (target.isFileURL || viewingTrash) && snapshot.map { sameLocation($0.directory, target) } == true
+    let keepContents = !loadingWithoutContents && (target.isFileURL || viewingTrash) && snapshot.map { sameLocation($0.directory, target) } == true
     startedAt = Date(); loading = true; lastError = nil
+    loadingReplacesContents = !keepContents
     if !keepContents { snapshot = nil; entries = [] }
     addressBar.homeDirectory = home
-    addressBar.setDirectory(target, title: target.isFileURL ? nil : locationLabel(target)); addressBar.showHidden = showHidden; search.placeholderString = NL("在{0}中搜索", locationLabel(target)); search.isEnabled = target.host != "airdrop"; searchBox.update()
+    addressBar.SetNavigationState(AddressNavigationState(location: target, title: target.isFileURL ? nil : locationLabel(target), tab: tabs[activeTab].id))
+    addressBar.showHidden = showHidden; search.placeholderString = NL("在{0}中搜索", locationLabel(target)); search.isEnabled = target.host != "airdrop"; searchBox.update()
     backButton.isEnabled = tabs[activeTab].index > 0; forwardButton.isEnabled = tabs[activeTab].index + 1 < tabs[activeTab].history.count; upButton.isEnabled = target.path != "/"
     rebuildTabs(); for (url, row) in sidebarRows { row.selected = url == target }
     if keepContents { updateStatus() } else { render() }
@@ -823,7 +986,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     }
     if target.scheme == "explorer" {
       loading = false; upButton.isEnabled = false; snapshot = DirectorySnapshot(directory: target, entries: [], skippedCount: 0, elapsedMilliseconds: 0)
-      specialView.show(target.host ?? "computer"); render(); return
+      specialView.show(target.host ?? "computer"); render(); restoreLocationState(); return
     }
     let task = Task.detached(priority: .userInitiated) { try DirectoryReader.read(target) }; loadTask = task
     Task { @MainActor [weak self] in
@@ -858,11 +1021,11 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     guard !stopped, refreshPending, directory.isFileURL, !searchActive else { return }
     if automaticRefreshBlocked || automaticRead != nil { scheduleAutomaticRefresh(); return }
     refreshPending = false
-    let target = directory, navigation = generation, queryToken = queryGeneration, order = sort, direction = ascending, hidden = showHidden, query = search.stringValue
+    let target = directory, navigation = generation, queryToken = queryGeneration, order = sort, direction = ascending, foldersFirst = foldersFirst, hidden = showHidden, query = search.stringValue
     let task = Task.detached(priority: .utility) {
       let snapshot = try DirectoryReader.read(target)
       try Task.checkCancellation()
-      return (snapshot, EntryQuery.apply(snapshot.entries, showHidden: hidden, query: query, sort: order, ascending: direction))
+      return (snapshot, EntryQuery.apply(snapshot.entries, showHidden: hidden, query: query, sort: order, ascending: direction, foldersFirst: foldersFirst))
     }
     automaticRead = task
     Task { @MainActor [weak self] in
@@ -873,13 +1036,10 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
         guard self.queryGeneration == queryToken, !self.automaticRefreshBlocked else { self.scheduleAutomaticRefresh(); return }
         self.snapshot = snapshot
         if self.entries != values || self.lastError != nil {
-          let scroll = self.mode == .details ? self.tableScroll : self.collectionScroll, origin = (self.mode == .details ? self.tableScroll : self.collectionScroll).contentView.bounds.origin
-          self.entries = values; self.selectedPaths.formIntersection(Set(values.map(\.id))); self.lastError = nil
+          let origin = self.fileScroll.contentView.bounds.origin
+          self.entries = values; self.lastError = nil
           self.render(); self.view.layoutSubtreeIfNeeded()
-          if let document = scroll.documentView {
-            let point = NSPoint(x: min(origin.x, max(0, document.bounds.width - scroll.contentSize.width)), y: min(origin.y, max(0, document.bounds.height - scroll.contentSize.height)))
-            scroll.contentView.scroll(to: point); scroll.reflectScrolledClipView(scroll.contentView)
-          }
+          self.content.scrollTo(origin)
           self.refreshVCS(force: true)
           self.automaticRefreshCount += 1
         }
@@ -895,6 +1055,8 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   }
   func stopObserving() {
     guard !stopped else { return }; stopped = true; generation += 1; queryGeneration += 1
+    selectionManager.endTracking()
+    addressBar.RevertEditChanges()
     directoryWatcher.stop(); automaticRead?.cancel(); reconnectTask?.cancel(); reconnectTask = nil; refreshWork?.cancel(); refreshWork = nil
     loadTask?.cancel(); queryTask?.cancel(); searchTask?.cancel()
     vcsGeneration += 1; vcsTask?.cancel(); vcsPendingRefresh = nil
@@ -902,7 +1064,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     inputNavigation?.close(); inputNavigation = nil; preferencesWork?.cancel(); vcsTimer?.invalidate(); vcsTimer = nil; groupingTimer?.invalidate(); groupingTimer = nil
     if let focusObserver { NotificationCenter.default.removeObserver(focusObserver); self.focusObserver = nil }
     if let preferencesObserver { NotificationCenter.default.removeObserver(preferencesObserver); self.preferencesObserver = nil }
-    if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
+    if let inputMonitor { NSEvent.removeMonitor(inputMonitor); self.inputMonitor = nil }
     if let paletteObserver { NotificationCenter.default.removeObserver(paletteObserver); self.paletteObserver = nil }
     if let settingsObserver { NotificationCenter.default.removeObserver(settingsObserver); self.settingsObserver = nil }
   }
@@ -916,38 +1078,70 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     }
     for column in table.tableColumns { (column.headerCell as? ExplorerHeaderCell)?.ascending = column.identifier.rawValue == sort.rawValue ? ascending : nil }; table.headerView?.needsDisplay = true
     guard let snapshot else { return }; queryGeneration += 1; queryTask?.cancel()
-    let token = queryGeneration, navigation = generation, hidden = showHidden, query = searchActive ? "" : search.stringValue, order = sort, direction = ascending
-    let task = Task.detached(priority: .userInitiated) { EntryQuery.apply(snapshot.entries, showHidden: hidden, query: query, sort: order, ascending: direction) }; queryTask = task
+    if directory.isFileURL && !searchActive && sameLocation(snapshot.directory, directory) {
+      addressBar.breadcrumbBar.SetCurrentFolderContainsSubFolders(snapshot.entries.contains {
+        $0.isDirectory && !$0.isPackage && (showHidden || !$0.isHidden)
+      })
+    }
+    let token = queryGeneration, navigation = generation, hidden = showHidden, query = searchActive ? "" : search.stringValue, order = sort, direction = ascending, foldersFirst = foldersFirst
+    let task = Task.detached(priority: .userInitiated) { EntryQuery.apply(snapshot.entries, showHidden: hidden, query: query, sort: order, ascending: direction, foldersFirst: foldersFirst) }; queryTask = task
     Task { @MainActor [weak self] in
       let result = await task.value; guard let self, self.queryGeneration == token, self.generation == navigation else { return }
-      self.entries = result.map { entry in var value = entry; value.vcsMark = self.vcsStatus?.statesByPath[entry.id]?.mark; return value }; self.selectedPaths.formIntersection(Set(result.map(\.id))); self.loading = false; self.displayedMilliseconds = Date().timeIntervalSince(self.startedAt) * 1000; self.render(); self.restoreLocationState()
+      self.entries = result.map { entry in var value = entry; value.vcsMark = self.vcsStatus?.statesByPath[entry.id]?.mark; return value }; self.loading = false; self.displayedMilliseconds = Date().timeIntervalSince(self.startedAt) * 1000; self.render(); self.restoreLocationState()
     }
   }
-  private func render() {
+  private func updateLoadingPlaceholder(needed: Bool) {
+    guard needed else {
+      loadingPlaceholderGeneration = nil
+      loadingView.isHidden = true
+      return
+    }
+    guard loadingPlaceholderGeneration != generation else { return }
+    let token = generation
+    loadingPlaceholderGeneration = token
+    loadingView.isHidden = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+      guard let self, !self.stopped, self.generation == token,
+            self.loadingPlaceholderGeneration == token, self.loadingWithoutContents else { return }
+      self.loadingView.isHidden = false
+    }
+  }
+
+  private func render(remappingSelection oldTopology: FileSelectionTopology? = nil) {
     if renamingEntry != nil { updateStatus(); return }
-    let loading = showsLoadingPlaceholder
+    let loading = loadingWithoutContents
     readClipboard()
     sizeSlider.doubleValue = Double(iconSize); sizeValue.stringValue = "\(Int(iconSize))"
     syncingSelection = true
-    tableScroll.isHidden = mode != .details || loading || entries.isEmpty
-    collectionScroll.isHidden = mode == .details || loading
-    // Hidden views can still receive layout callbacks after a directory or layout change.
+    selectionManager.endTracking()
+    let document: NSView = mode == .details ? table : collection
+    content.rememberDocumentOrigin(beforeInstalling: document)
+    fileScroll.isHidden = desktop == nil && (loading || (mode == .details && entries.isEmpty))
+    let previousTopology = selectionManager.topology
     rebuildGroups()
+    let canResolveSelection = pendingLocationState == nil || snapshot.map { sameLocation($0.directory, directory) } == true
+    if !self.loading && canResolveSelection {
+      let requested = pendingLocationState?.requestedPaths
+      if let requested {
+        selectionManager.replaceSelection(paths: requested, notify: false)
+        pendingLocationState?.requestedPaths = nil
+      }
+      if requested == nil, let oldTopology { selectionManager.OnGroupByChanged(previous: oldTopology) }
+      selectionManager.OnCollectionEvent(previous: previousTopology)
+    }
     table.reloadData(); collection.reloadData()
-    let selected = displayRows.indices.filter { row in entryIndex(at: row).map { selectedPaths.contains(entries[$0].id) } ?? false }
-    table.selectRowIndexes(IndexSet(selected), byExtendingSelection: false)
-    collection.selectionIndexPaths = mode == .details || loading ? [] : Set(selected.map { IndexPath(item: $0, section: 0) })
+    content.install(document)
+    projectSelection(reloading: true)
     syncingSelection = false
-    emptyLabel.stringValue = loading ? NL("正在读取…") : lastError == nil ? (search.stringValue.isEmpty ? NL("此文件夹为空") : NL("没有匹配的项目")) : NL("无法显示此位置")
+    emptyLabel.stringValue = lastError == nil ? (search.stringValue.isEmpty ? NL("此文件夹为空") : NL("没有匹配的项目")) : NL("无法显示此位置")
     let special = directory.scheme == "explorer" && !viewingTrash
     specialView.isHidden = !special
     let empty = !loading && entries.isEmpty && !special
-    emptyLabel.isHidden = special || !loading && !empty; emptyIcon.isHidden = !empty
-    emptyIcon.image = search.stringValue.isEmpty ? ExplorerIcons.folder(size: 68) : ExplorerIcons.image("search", size: 42, color: ExplorerPalette.secondary)
-    loadingView.isHidden = !loading || special
+    emptyLabel.isHidden = !empty; emptyIcon.isHidden = !empty
+    emptyIcon.image = desktop != nil ? nil : search.stringValue.isEmpty ? ExplorerIcons.folder(size: 68) : ExplorerIcons.image("search", size: 42, color: ExplorerPalette.secondary)
+    updateLoadingPlaceholder(needed: desktop == nil && loading && !special)
+    if desktop != nil { emptyLabel.isHidden = true; emptyIcon.isHidden = true; emptyState.isHidden = true }
     spinner.stopAnimation(nil); spinner.isHidden = true
-    tableScroll.isHidden = mode != .details || loading || entries.isEmpty
-    collectionScroll.isHidden = mode == .details || loading
     if lastError == nil { lastError = operationError }
     errorBar.color = lastError == nil ? ExplorerPalette.surface : ExplorerPalette.errorSurface
     errorLabel.textColor = lastError == nil ? ExplorerPalette.text : ExplorerPalette.errorText
@@ -964,20 +1158,23 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   }
   private func updateStatus() {
     for (url, row) in sidebarRows { row.ejectEnabled = !busy && !ejectingVolumes.contains(url.path) }
-    let chosen = selectedEntries(), total = chosen.filter { !$0.isDirectory }.reduce(Int64(0)) { $0 + $1.size }
-    status.stringValue = loading ? NL("正在读取…") : NL("{0} 个项目", entries.count) + (chosen.isEmpty ? "" : NL("     已选择 {0} 个项目", chosen.count)) + (total > 0 ? "     \(ExplorerFormat.size(total))" : "") + (message.isEmpty ? (showHidden ? NL("     显示隐藏的项目") : "") : "     \(message)")
-    commands["cut"]?.isEnabled = !chosen.isEmpty && !busy && !viewingTrash; commands["copy"]?.isEnabled = !chosen.isEmpty && !busy
+    let count = selectedEntryCount, total = selectedBytes
+    status.stringValue = loading ? NL("正在读取…") : NL("{0} 个项目", entries.count) + ((count == 0) ? "" : NL("     已选择 {0} 个项目", count)) + (total > 0 ? "     \(ExplorerFormat.size(total))" : "") + (message.isEmpty ? (showHidden ? NL("     显示隐藏的项目") : "") : "     \(message)")
+    commands["cut"]?.isEnabled = count > 0 && !busy && !viewingTrash; commands["copy"]?.isEnabled = count > 0 && !busy
     commands["paste"]?.isEnabled = (!clipboard.isEmpty || filePasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])) && !busy && writable
-    commands["rename"]?.isEnabled = chosen.count == 1 && !busy && !viewingTrash; commands["share"]?.isEnabled = !chosen.isEmpty && !busy; commands["trash"]?.isEnabled = !chosen.isEmpty && !busy && !viewingTrash && !networkDeletionHint
-    commands["trash"]?.toolTip = networkDeletionHint ? NL("暂不支持删除网络项目。") : deletionTitle + " " + shortcutHint("trash")
-    commands["airdrop"]?.isEnabled = !chosen.isEmpty && !busy; commands["terminal"]?.isEnabled = directory.isFileURL && !busy
+    let network = networkDeletionHint
+    commands["rename"]?.isEnabled = count == 1 && !busy && !viewingTrash; commands["trash"]?.isEnabled = count > 0 && !busy && !viewingTrash && !network
+    commands["trash"]?.toolTip = network ? NL("暂不支持删除网络项目。") : NL("删除") + " " + shortcutHint("trash")
+    commands["airdrop"]?.isEnabled = count > 0 && !busy; commands["terminal"]?.isEnabled = directory.isFileURL && !busy
     commands["undo"]?.isEnabled = !undoChanges.isEmpty && !busy; commands["refresh"]?.isEnabled = !busy
-    commands["batchRename"]?.isEnabled = selectedPaths.count >= 2 && !busy && !viewingTrash
+    commands["batchRename"]?.isEnabled = count >= 2 && !busy && !viewingTrash
     if let vcsStatus, vcsStatus.error == nil { status.stringValue += "     \(vcsStatus.kind == .git ? "Git" : "SVN") · \(vcsStatus.branch)" }
     if !directory.isFileURL { status.stringValue = locationLabel(directory) }
     newButton.isEnabled = !busy && writable; detailViewButton.active = mode == .details; iconViewButton.active = mode == .icons; previewButton.active = paneMode == "preview"
   }
   private func configureCollectionLayout() {
+    if desktop != nil { mode = .icons; paneMode = ""; groupMode = .none }
+    guard mode != .details else { return }
     collection.autoresizingMask = mode == .list ? [.height] : [.width]
     // Give each layout organization its own instance, as recommended by AppKit.
     if collectionLayout.mode != mode {
@@ -989,12 +1186,14 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   }
   func updateMode(persist: Bool = true) {
     configureCollectionLayout(); table.rowHeight = preferredRowHeight
-    collectionLayout.invalidateLayout(); sizeSlider.doubleValue = Double(iconSize); sizeValue.stringValue = "\(Int(iconSize))"
+    if mode != .details { collectionLayout.invalidateLayout() }
+    sizeSlider.doubleValue = Double(iconSize); sizeValue.stringValue = "\(Int(iconSize))"
     if persist { saveView() }; render(); view.window?.makeFirstResponder(mode == .details ? table : collection)
   }
   func setView(_ layout: ExplorerLayoutMode, size: CGFloat? = nil) { mode = layout; if let size { iconSize = size }; updateMode() }
   @objc private func resizeIcons() { iconSize = CGFloat((sizeSlider.doubleValue / 8).rounded() * 8); updateMode() }
   private func saveView(group: String = "layout") {
+    if desktop != nil { return }
     guard directory.isFileURL || directory.scheme == "explorer" else { return }
     let key = directory.isFileURL ? directory.path : directory.absoluteString
     savedFolderViews = defaults.dictionary(forKey: "folderViews") as? [String: [String: Any]] ?? [:]
@@ -1006,8 +1205,8 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       if detailColumns == (DetailColumns(propertyList: global["columns"]) ?? DetailColumns()) { current.removeValue(forKey: "columns") }
       else { current["columns"] = detailColumns.propertyList }
     } else if group == "sort" {
-      if sort.rawValue == (global["sort"] as? String ?? "name") && ascending == (global["ascending"] as? Bool ?? true) { current.removeValue(forKey: "sort"); current.removeValue(forKey: "ascending") }
-      else { current["sort"] = sort.rawValue; current["ascending"] = ascending }
+      if sort.rawValue == (global["sort"] as? String ?? "name") && ascending == (global["ascending"] as? Bool ?? true) && foldersFirst == (global["foldersFirst"] as? Bool ?? true) { current.removeValue(forKey: "sort"); current.removeValue(forKey: "ascending"); current.removeValue(forKey: "foldersFirst") }
+      else { current["sort"] = sort.rawValue; current["ascending"] = ascending; current["foldersFirst"] = foldersFirst }
     } else {
       if mode.rawValue == (global["view"] as? String ?? "icons") && Int(iconSize) == (global["iconSize"] as? Int ?? 64) { current.removeValue(forKey: "view"); current.removeValue(forKey: "iconSize") }
       else { current["view"] = mode.rawValue; current["iconSize"] = Int(iconSize) }
@@ -1025,6 +1224,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     defaults.set(savedFolderViews, forKey: "folderViews")
   }
   private func restoreView(_ url: URL, touch: Bool = false) {
+    if desktop != nil { mode = .icons; iconSize = 64; paneMode = ""; configureCollectionLayout(); return }
     guard url.isFileURL || url.scheme == "explorer" else { return }
     let key = url.isFileURL ? url.path : url.absoluteString
     savedFolderViews = defaults.dictionary(forKey: "folderViews") as? [String: [String: Any]] ?? [:]
@@ -1038,9 +1238,9 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     let global = defaults.dictionary(forKey: "defaultFolderView") ?? [:], saved = savedFolderViews[key] ?? [:]
     mode = ExplorerLayoutMode(rawValue: global["view"] as? String ?? "icons") ?? .icons
     iconSize = CGFloat((32...128).contains(global["iconSize"] as? Int ?? 64) ? global["iconSize"] as? Int ?? 64 : 64)
-    sort = EntrySort(rawValue: global["sort"] as? String ?? "name") ?? .name; ascending = global["ascending"] as? Bool ?? true
+    sort = EntrySort(rawValue: global["sort"] as? String ?? "name") ?? .name; ascending = global["ascending"] as? Bool ?? true; foldersFirst = global["foldersFirst"] as? Bool ?? true
     if let view = saved["view"] as? String, let layout = ExplorerLayoutMode(rawValue: view), let size = saved["iconSize"] as? Int, (32...128).contains(size) { mode = layout; iconSize = CGFloat(size) }
-    if let order = saved["sort"] as? String, let key = EntrySort(rawValue: order), let direction = saved["ascending"] as? Bool { sort = key; ascending = direction }
+    if let order = saved["sort"] as? String, let key = EntrySort(rawValue: order), let direction = saved["ascending"] as? Bool { sort = key; ascending = direction; foldersFirst = saved["foldersFirst"] as? Bool ?? foldersFirst }
     groupMode = EntryGroupMode(rawValue: saved["groupBy"] as? String ?? global["groupBy"] as? String ?? "none") ?? .none
     groupNewestFirst = saved["groupNewestFirst"] as? Bool ?? global["groupNewestFirst"] as? Bool ?? true
     groupFoldersFirst = saved["groupFoldersFirst"] as? Bool ?? global["groupFoldersFirst"] as? Bool ?? true
@@ -1048,12 +1248,141 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     detailColumns = DetailColumns(propertyList: saved["columns"]) ?? DetailColumns(propertyList: global["columns"]) ?? DetailColumns()
     configureCollectionLayout()
   }
-  func selectedEntries() -> [FileEntry] { displayRows.compactMap { $0.entry }.map { entries[$0] }.filter { selectedPaths.contains($0.id) } }
+  func selectedEntries() -> [FileEntry] {
+    var seen = Set<String>()
+    if !selectedHiddenEntries.isEmpty {
+      return selectionManager.GetSelection().compactMap { node in
+        guard let path = node.path, seen.insert(path).inserted,
+              let index = groupingIndexes[path] else { return nil }
+        return entries[index]
+      }
+    }
+    return selectedRows.compactMap { row in
+      guard let index = entryIndex(at: row), entries.indices.contains(index) else { return nil }
+      let entry = entries[index]
+      return seen.insert(entry.id).inserted ? entry : nil
+    }
+  }
+
+  private func fileNode(at row: Int) -> FileSelectionNode? {
+    selectionManager.fileNode(at: row)
+  }
+
+  private func selectionDidChange(affected: IndexSet?) {
+    if projectSelection(affected: affected) {
+      updateStatus()
+      if !paneMode.isEmpty { updatePane() }
+    }
+  }
+
+  private func recordOperationSelection(_ paths: Set<String>, tab index: Int) {
+    let position = tabs[index].index
+    var state = tabs[index].locationStates[position] ?? BrowserLocationState()
+    if index == activeTab {
+      rememberLocationState()
+      state = pendingLocationState ?? tabs[index].locationStates[position] ?? state
+      state.requestedPaths = paths
+      prepareLocationState(state)
+    } else {
+      state.requestedPaths = paths
+      tabs[index].locationStates[position] = state
+    }
+  }
+
+  @discardableResult
+  private func projectSelection(affected: IndexSet? = nil, reloading: Bool = false) -> Bool {
+    let focus = selectionManager.state.focus.flatMap { selectionManager.topology.rowByNode[$0] }
+    if let previous = projectedFocusRow, previous != focus { displayFileFocus(at: previous, focused: false) }
+    if let focus { displayFileFocus(at: focus, focused: true) }
+    projectedFocusRow = focus
+    var added = IndexSet(), removed = IndexSet()
+    if let affected {
+      for row in affected {
+        let selected = fileNode(at: row).map(selectionManager.IsSelected) ?? false
+        if selected != selectedRows.contains(row) {
+          if selected { added.insert(row) } else { removed.insert(row) }
+        }
+      }
+    } else {
+      let next = selectionManager.state.visibleRows(in: selectionManager.topology)
+      added = next.subtracting(selectedRows)
+      removed = selectedRows.subtracting(next)
+    }
+    let previousHidden = selectedHiddenEntries
+    if affected == nil {
+      selectedHiddenEntries = IndexSet(selectionManager.topology.hiddenItems.compactMap { node in
+        guard selectionManager.IsSelected(node), let path = node.path else { return nil }
+        return groupingIndexes[path]
+      })
+    }
+    let hiddenChanged = previousHidden != selectedHiddenEntries
+    selectedRows.subtract(removed); selectedRows.formUnion(added)
+    if reloading || hiddenChanged {
+      selectedBytes = 0
+      for row in selectedRows { selectedBytes += bytes(at: row) }
+      for index in selectedHiddenEntries where !entries[index].isDirectory { selectedBytes += entries[index].size }
+      selectedNetworkRows = networkRows(in: selectedRows)
+      updateHiddenNetwork()
+    } else {
+      for row in removed { selectedBytes -= bytes(at: row) }
+      for row in added { selectedBytes += bytes(at: row) }
+      selectedNetworkRows.subtract(removed)
+      selectedNetworkRows.formUnion(networkRows(in: added))
+    }
+    let changed = hiddenChanged || !added.isEmpty || !removed.isEmpty
+    guard changed || reloading else { return false }
+    let wasSyncing = syncingSelection
+    syncingSelection = true
+    defer { syncingSelection = wasSyncing }
+    if mode == .details {
+      if table.selectedRowIndexes != selectedRows {
+        table.selectRowIndexes(selectedRows, byExtendingSelection: false)
+      }
+      let changedRows = added.union(removed)
+      if !changedRows.isEmpty {
+        table.enumerateAvailableRowViews { view, row in
+          if (row > 0 && changedRows.contains(row - 1)) || changedRows.contains(row + 1) { view.needsDisplay = true }
+        }
+      }
+      if reloading, !collection.selectionIndexPaths.isEmpty { collection.selectionIndexPaths = [] }
+    } else if reloading {
+      collection.selectionIndexPaths = loadingWithoutContents ? [] : Set(selectedRows.map { IndexPath(item: $0, section: 0) })
+    } else {
+      let deselect = Set(removed.map { IndexPath(item: $0, section: 0) })
+      let select = Set(added.map { IndexPath(item: $0, section: 0) })
+      if !deselect.isEmpty { collection.deselectItems(at: deselect) }
+      if !select.isEmpty { collection.selectItems(at: select, scrollPosition: []) }
+    }
+    return changed
+  }
+
+  private func displayFileFocus(at row: Int, focused: Bool) {
+    if mode == .details, row < table.numberOfRows {
+      (table.rowView(atRow: row, makeIfNecessary: false) as? FileRowView)?.selectionFocused = focused
+    } else if mode != .details, collection.numberOfSections > 0, row < collection.numberOfItems(inSection: 0) {
+      (collection.item(at: IndexPath(item: row, section: 0)) as? IconItem)?.selectionFocused = focused
+    }
+  }
+
+  private func bytes(at row: Int) -> Int64 {
+    guard let index = entryIndex(at: row), entries.indices.contains(index), !entries[index].isDirectory else { return 0 }
+    return entries[index].size
+  }
+
+  private func captureAppKitSelection(_ rows: IndexSet, focus: Int?) {
+    let added = rows.subtracting(selectedRows), removed = selectedRows.subtracting(rows)
+    guard !added.isEmpty || !removed.isEmpty else { return }
+    if rows.isEmpty { selectionManager.SelectionChange(.clear); return }
+    selectionManager.SelectionChange(.changeItems(added: added.compactMap(fileNode), removed: removed.compactMap(fileNode),
+                                focus: (focus ?? added.last).flatMap(fileNode)), affected: added.union(removed))
+  }
+
   private func displayName(_ entry: FileEntry) -> String { if entry.isPackage { return entry.url.deletingPathExtension().lastPathComponent }; return extensions || entry.isDirectory || entry.url.pathExtension.isEmpty ? entry.name : entry.url.deletingPathExtension().lastPathComponent }
 
   func entryIndex(at row: Int) -> Int? { displayRows.indices.contains(row) ? displayRows[row].entry : nil }
   func groupIndex(at row: Int) -> Int? { displayRows.indices.contains(row) ? displayRows[row].group : nil }
   private func groupTitle(_ index: Int) -> String { "\(groups[index].title) (\(groups[index].entries.count))" }
+  private func selectionGroupID(_ id: String) -> String { groupMode.rawValue + ":" + id }
   private func rebuildGroups() {
     groupingDay = Calendar.current.startOfDay(for: Date())
     let signature = "\(groupMode.rawValue)|\(groupNewestFirst)|\(groupFoldersFirst)|\(groupingDay.timeIntervalSince1970)"
@@ -1071,22 +1400,39 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       for (index, group) in groups.enumerated() {
         displayRows.append(ExplorerDisplayRow(group: index))
         if !collapsedGroups.contains(group.id) {
-          displayRows.append(contentsOf: group.entries.compactMap { groupingIndexes[$0.id].map { ExplorerDisplayRow(entry: $0) } })
+          let selectionGroup = selectionGroupID(group.id)
+          displayRows.append(contentsOf: group.entries.compactMap { groupingIndexes[$0.id].map { ExplorerDisplayRow(entry: $0, selectionGroup: selectionGroup) } })
         }
       }
     }
-    collectionLayout.groupHeaderRows = Set(displayRows.indices.filter { displayRows[$0].group != nil })
+    let groupRows = displayRows.indices.filter { displayRows[$0].group != nil }
+    collectionLayout.groupHeaderRows = Set(groupRows)
+    table.groupHeaderRows = IndexSet(groupRows)
+    let nodes: [FileSelectionNode] = displayRows.map { row in
+      if let group = row.group { return .group(selectionGroupID(groups[group].id)) }
+      let entry = entries[row.entry!]
+      return .item(entry.id, group: row.selectionGroup, identity: entry.resourceIdentifier)
+    }
+    let items: [FileSelectionNode]? = groupMode == .none ? nil : groups.flatMap { group in
+      let selectionGroup = selectionGroupID(group.id)
+      return group.entries.map { FileSelectionNode.item($0.id, group: selectionGroup, identity: $0.resourceIdentifier) }
+    }
+    let hidden = collapsedGroups.intersection(Set(groups.map(\.id))).map(selectionGroupID)
+    selectionManager.topology = FileSelectionTopology(rows: nodes, items: items, hiddenGroups: Set(hidden))
     collectionLayout.invalidateLayout()
   }
   func setGrouping(_ mode: EntryGroupMode) {
     guard groupMode != mode else { return }
-    cancelInlineRename(); groupMode = mode; groupNewestFirst = mode != .kind; collapsedGroups = []; saveView(group: "grouping"); render()
+    cancelInlineRename()
+    let oldTopology = selectionManager.topology
+    groupMode = mode; groupNewestFirst = mode != .kind; collapsedGroups = []
+    saveView(group: "grouping"); render(remappingSelection: oldTopology)
   }
   func toggleGroup(at row: Int) {
     guard let index = groupIndex(at: row), renamingEntry == nil else { return }
     let id = groups[index].id
     if collapsedGroups.contains(id) { collapsedGroups.remove(id) }
-    else { collapsedGroups.insert(id); selectedPaths.subtract(groups[index].entries.map(\.id)) }
+    else { collapsedGroups.insert(id) }
     saveView(group: "grouping"); render()
   }
   func groupingMenu() -> [ExplorerMenuItem] {
@@ -1097,7 +1443,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       ExplorerMenuItem(title: NL("递减"), checked: groupNewestFirst, enabled: groupMode != .none, action: { [weak self] in self?.setGroupOrder(true) }),
       ExplorerMenuItem(title: NL("文件夹始终置顶"), checked: groupFoldersFirst, enabled: groupMode != .none, divider: true, action: { [weak self] in guard let self else { return }; self.groupFoldersFirst.toggle(); self.saveView(group: "grouping"); self.render() }),
       ExplorerMenuItem(title: NL("展开所有组"), enabled: !collapsedGroups.isEmpty, divider: true, action: { [weak self] in guard let self else { return }; self.collapsedGroups = []; self.saveView(group: "grouping"); self.render() }),
-      ExplorerMenuItem(title: NL("折叠所有组"), enabled: !groups.isEmpty, action: { [weak self] in guard let self else { return }; self.collapsedGroups = Set(self.groups.map(\.id)); self.selectedPaths = []; self.saveView(group: "grouping"); self.render() })]
+      ExplorerMenuItem(title: NL("折叠所有组"), enabled: !groups.isEmpty, action: { [weak self] in guard let self else { return }; self.collapsedGroups = Set(self.groups.map(\.id)); self.saveView(group: "grouping"); self.render() })]
     return items
   }
   private func setGroupOrder(_ newest: Bool) { groupNewestFirst = newest; saveView(group: "grouping"); render() }
@@ -1106,25 +1452,32 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { entryIndex(at: row) != nil }
   func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool { groupIndex(at: row) != nil }
   func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat { groupIndex(at: row) != nil ? max(38, appliedFontSize + 25) : preferredRowHeight }
-  func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { FileRowView() }
+  func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+    let view = FileRowView()
+    view.selectionFocused = selectionManager.state.focus.flatMap { selectionManager.topology.rowByNode[$0] } == row
+    return view
+  }
   func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
     if let group = groupIndex(at: row) {
       let cell = (table.makeView(withIdentifier: .init("group"), owner: self) as? ExplorerGroupCell) ?? ExplorerGroupCell()
       cell.identifier = .init("group"); cell.title = groupTitle(group); cell.collapsed = collapsedGroups.contains(groups[group].id); cell.onToggle = { [weak self] in self?.toggleGroup(at: row) }; return cell
     }
-    guard let index = entryIndex(at: row), let id = tableColumn?.identifier else { return nil }; let entry = entries[index]
+    guard let index = entryIndex(at: row), let tableColumn else { return nil }; let entry = entries[index], id = tableColumn.identifier
     if id.rawValue == "name" {
       let cell = (table.makeView(withIdentifier: id, owner: self) as? NameCell) ?? NameCell(); cell.identifier = id; cell.configure(entry, name: displayName(entry)); cell.checkboxes = checkboxes
-      cell.checkbox.state = selectedPaths.contains(entry.id) ? .on : .off; cell.checkbox.changed = { [weak self] in self?.toggleSelection(entry.id, selected: $0) }
+      cell.checkbox.state = fileNode(at: row).map(selectionManager.IsSelected) == true ? .on : .off; cell.checkbox.changed = { [weak self] in self?.toggleSelection(at: row, selected: $0) }
       cell.alphaValue = isCut && clipboard.contains(entry.url) ? 0.44 : entry.isHidden ? 0.6 : 1; return cell
     }
     let cell = (table.makeView(withIdentifier: id, owner: self) as? MetadataCell) ?? MetadataCell(); cell.identifier = id; cell.value.font = ExplorerTypography.font()
-    cell.value.alignment = .left
-    switch id.rawValue { case "modified": cell.value.stringValue = entry.modified.map(dateFormatter.string) ?? ""; case "created": cell.value.stringValue = entry.created.map(dateFormatter.string) ?? ""; case "size": cell.value.stringValue = entry.isDirectory ? "" : ExplorerFormat.size(entry.size); cell.value.alignment = .right; default: cell.value.stringValue = entry.kind }; return cell
+    cell.value.alignment = tableColumn.headerCell.alignment
+    switch id.rawValue { case "modified": cell.value.stringValue = entry.modified.map(dateFormatter.string) ?? ""; case "created": cell.value.stringValue = entry.created.map(dateFormatter.string) ?? ""; case "added": cell.value.stringValue = entry.added.map(dateFormatter.string) ?? "—"; case "size": cell.value.stringValue = entry.isDirectory ? "" : ExplorerFormat.size(entry.size); default: cell.value.stringValue = entry.kind }; return cell
   }
-  func tableViewSelectionDidChange(_ notification: Notification) { guard !syncingSelection, mode == .details else { return }; selectedPaths = Set(table.selectedRowIndexes.compactMap { entryIndex(at: $0).map { entries[$0].id } }); updateStatus(); updatePane() }
+  func tableViewSelectionDidChange(_ notification: Notification) {
+    guard !syncingSelection, mode == .details else { return }
+    captureAppKitSelection(table.selectedRowIndexes, focus: table.selectedRow >= 0 ? table.selectedRow : nil)
+  }
   func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) { guard !syncingSortDescriptors, let descriptor = tableView.sortDescriptors.first, let key = descriptor.key, let order = EntrySort(rawValue: key) else { return }; sort = order; ascending = descriptor.ascending; saveView(group: "sort"); recompute() }
-  func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int { mode == .details || showsLoadingPlaceholder ? 0 : displayRows.count }
+  func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int { mode == .details || loadingWithoutContents ? 0 : displayRows.count }
   func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
     if let group = groupIndex(at: indexPath.item) {
       let item = collection.makeItem(withIdentifier: .init("group"), for: indexPath) as! ExplorerGroupItem
@@ -1134,13 +1487,22 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     guard let index = entryIndex(at: indexPath.item) else { item.view.isHidden = true; return item }
     let entry = entries[index]; item.view.isHidden = false
     item.configure(entry, name: displayName(entry), mode: mode, size: iconSize, checkboxes: checkboxes)
-    item.checkbox.changed = { [weak self] in self?.toggleSelection(entry.id, selected: $0) }; return item
+    if desktop != nil { item.setDesktopAppearance() }
+    item.selectionFocused = selectionManager.state.focus.flatMap { selectionManager.topology.rowByNode[$0] } == indexPath.item
+    item.checkbox.changed = { [weak self] in self?.toggleSelection(at: indexPath.item, selected: $0) }; return item
   }
   func collectionView(_ collectionView: NSCollectionView, shouldSelectItemsAt indexPaths: Set<IndexPath>) -> Set<IndexPath> { Set(indexPaths.filter { entryIndex(at: $0.item) != nil }) }
   func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) { syncCollectionSelection() }
   func collectionView(_ collectionView: NSCollectionView, didDeselectItemsAt indexPaths: Set<IndexPath>) { syncCollectionSelection() }
-  private func syncCollectionSelection() { guard !syncingSelection, mode != .details else { return }; selectedPaths = Set(collection.selectionIndexPaths.compactMap { entryIndex(at: $0.item).map { entries[$0].id } }); updateStatus(); updatePane() }
-  private func toggleSelection(_ path: String, selected: Bool) { if selected { selectedPaths.insert(path) } else { selectedPaths.remove(path) }; render() }
+  private func syncCollectionSelection() {
+    guard !syncingSelection, mode != .details else { return }
+    captureAppKitSelection(IndexSet(collection.selectionIndexPaths.map(\.item)), focus: nil)
+  }
+
+  private func toggleSelection(at row: Int, selected: Bool) {
+    guard let node = fileNode(at: row) else { return }
+    selectionManager.SelectionChange(.set(node, selected), affected: IndexSet(integer: row))
+  }
   func controlTextDidChange(_ obj: Notification) { guard (obj.object as? NSTextField) === search else { return }; searchBox.update(); if !directory.isFileURL { specialView.filter(search.stringValue); return }; if search.stringValue.isEmpty { if searchActive { searchActive = false; reload() } else { recompute() } } }
 
   var canDetachTab: Bool {
@@ -1158,15 +1520,16 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   }
   func adopt(_ tab: BrowserTab) {
     guard !tab.history.isEmpty, tab.history.indices.contains(tab.index) else { return }
-    tabs = [tab]; activeTab = 0; prepareLocationState(tab.locationStates[tab.index] ?? BrowserLocationState(selection: tab.selectedPaths)); restoreView(tab.directory, touch: true)
+    tabs = [tab]; activeTab = 0; prepareLocationState(tab.locationStates[tab.index] ?? BrowserLocationState()); restoreView(tab.directory, touch: true)
   }
   func openTab(at url: URL) {
+    if let desktop { desktop.openFolder(url); return }
     rememberLocationState()
     tabs.append(BrowserTab(history: [url])); activeTab = tabs.count - 1; prepareLocationState(BrowserLocationState()); search.stringValue = ""; searchActive = false; restoreView(directory, touch: true); reload()
     view.layoutSubtreeIfNeeded(); tabsDocument.subviews.last?.scrollToVisible(tabsDocument.subviews.last!.bounds)
   }
   @objc func newTab() { openTab(at: NativeStartLocation.load(defaults).url(home: home, defaults: defaults)) }
-  @objc func closeTab() { closeTab(at: activeTab) }
+  @objc func closeTab() { if desktop != nil { return }; closeTab(at: activeTab) }
   private func closeTab(at index: Int) {
     guard tabs.indices.contains(index) else { return }
     if tabs.count == 1 { view.window?.close(); return }
@@ -1174,54 +1537,37 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     rememberLocationState()
     tabs.remove(at: index)
     if index < activeTab || wasActive { activeTab = max(0, activeTab - 1) }
-    if wasActive { prepareLocationState(tabs[activeTab].locationStates[tabs[activeTab].index] ?? BrowserLocationState(selection: selectedPaths)); search.stringValue = ""; searchActive = false; restoreView(directory, touch: true); reload() } else { rebuildTabs() }
+    if wasActive { prepareLocationState(tabs[activeTab].locationStates[tabs[activeTab].index] ?? BrowserLocationState()); search.stringValue = ""; searchActive = false; restoreView(directory, touch: true); reload() } else { rebuildTabs() }
   }
   func switchTab(to index: Int) {
     guard tabs.indices.contains(index), index != activeTab else { return }
     rememberLocationState(); activeTab = index
-    prepareLocationState(tabs[activeTab].locationStates[tabs[activeTab].index] ?? BrowserLocationState(selection: selectedPaths))
+    prepareLocationState(tabs[activeTab].locationStates[tabs[activeTab].index] ?? BrowserLocationState())
     search.stringValue = ""; searchActive = false; restoreView(directory, touch: true); reload()
   }
   @objc func back() { travelHistory(-1) }
   @objc func forward() { travelHistory(1) }
   @objc func up() { navigate(to: directory.deletingLastPathComponent()) }
-  @objc func focusAddress() { addressBar.beginEditing() }
-  @objc func focusSearch() { view.window?.makeFirstResponder(search); search.selectText(nil) }
-  @objc func goAddress() { goAddress(address.stringValue) }
-  private func goAddress(_ value: String) {
-    let input = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !input.isEmpty, !input.contains("\0") else { return }
-    let targetDir = directory.isFileURL ? directory : home
-    if NativeTerminal.isTerminalAlias(input) {
-      openTerminal(at: targetDir)
-      return
-    }
-    if let command = NativeTerminal.extractCommand(from: input, currentDirectory: targetDir, home: home) {
-      do {
-        try NativeTerminal.runCommand(command, in: targetDir, selected: defaults.string(forKey: NativeTerminal.preferenceKey) ?? "")
-      } catch {
-        lastError = error.localizedDescription; render()
+  @objc func focusAddress() { if let desktop { desktop.openFolder(directory); return }; addressBar._SetFocusAndEditMode() }
+  @objc func focusSearch() { if let desktop { desktop.openFolder(directory); return }; view.window?.makeFirstResponder(search); search.selectText(nil) }
+  private func openAddressDestination(_ destination: AddressDestination) throws {
+    switch destination {
+    case .location(let url):
+      navigate(to: url)
+    case .mountedShare(let url, let address):
+      rememberServer(address)
+      navigate(to: url)
+    case .item(let url):
+      if NativeArchives.isArchive(url), let window = view.window {
+        NativeArchiveWindow.present(archive: url, parent: window) { [weak self] in self?.acceptExternalResult($0) }
+      } else if !NSWorkspace.shared.open(url) {
+        throw NativeNetwork.failure("无法打开此项目。")
       }
-      return
-    }
-    addressSubmission += 1; let request = addressSubmission
-    if input.lowercased().hasPrefix("smb:") { connectServer(input); return }
-    let base = directory, tab = tabs[activeTab].id, home = self.home
-    Task { @MainActor [weak self] in
-      do {
-        let metadata = try await Task.detached { try NativeAddressPath.metadata(NativeAddressPath.resolve(input, current: base, home: home)) }.value
-        guard let self, self.addressSubmission == request, self.tabs[self.activeTab].id == tab, self.directory == base else { return }
-        if metadata.isFolder { self.navigate(to: metadata.url) }
-        else if NativeArchives.isArchive(metadata.url), let window = self.view.window { NativeArchiveWindow.present(archive: metadata.url, parent: window) { [weak self] in self?.acceptExternalResult($0) } }
-        else if !NSWorkspace.shared.open(metadata.url) { throw NativeNetwork.failure("无法打开此项目。") }
-        self.addressBar.recentPaths = Array(([metadata.url.path] + self.addressBar.recentPaths.filter { $0 != metadata.url.path }).prefix(25))
-        self.defaults.set(self.addressBar.recentPaths, forKey: "typedPaths")
-      } catch { guard let self, self.addressSubmission == request, self.tabs[self.activeTab].id == tab, self.directory == base else { return }; self.lastError = self.errorMessage(error); self.render() }
     }
   }
 
   @objc func toggleHidden() { showHidden.toggle(); defaults.set(showHidden, forKey: "showHidden"); addressBar.showHidden = showHidden; recompute(); for path in expanded { readFolderChildren(URL(fileURLWithPath: path)) }; rebuildSidebar() }
-  @objc func selectAllFiles() { selectedPaths = Set(displayRows.compactMap { $0.entry }.map { entries[$0].id }); render() }
+  @objc func selectAllFiles() { selectionManager.SelectionChange(.all) }
   @objc func openSelected() {
     guard let entry = selectedEntries().first, selectedPaths.count == 1 else { return }
     collection.clearExpandedNames()
@@ -1246,7 +1592,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     generation += 1; queryGeneration += 1; loadTask?.cancel(); queryTask?.cancel(); searchTask?.cancel()
     let token = generation, target = directory, hidden = showHidden
     let mode = FileSearchMode(rawValue: defaults.string(forKey: "searchMode") ?? "") ?? .text, filters = searchFilters
-    loading = true; lastError = nil; snapshot = nil; entries = []; searchActive = true; selectedPaths = []; render()
+    loading = true; loadingReplacesContents = true; lastError = nil; snapshot = nil; entries = []; searchActive = true; selectedPaths = []; render()
     let task = Task.detached(priority: .userInitiated) { try FileSearch.search(in: target, query: query, showHidden: hidden, mode: mode, filters: filters) }; searchTask = task
     Task { @MainActor [weak self] in
       do { let result = try await task.value; guard let self, self.generation == token else { return }; self.snapshot = DirectorySnapshot(directory: target, entries: result.entries, skippedCount: result.skipped, elapsedMilliseconds: 0); self.message = result.truncated ? NL("已达到搜索上限") : ""; self.recompute() }
@@ -1289,12 +1635,16 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   }
 
   func sortMenu() -> [ExplorerMenuItem] {
-    var items = [(NL("名称"), EntrySort.name), (NL("修改日期"), .modified), (NL("创建日期"), .created), (NL("类型"), .kind), (NL("大小"), .size)].map { name, key in ExplorerMenuItem(title: name, checked: sort == key, action: { [weak self] in self?.sort = key; self?.saveView(group: "sort"); self?.recompute() }) }
-    items += [ExplorerMenuItem(title: NL("递增"), checked: ascending, divider: true, action: { [weak self] in self?.ascending = true; self?.saveView(group: "sort"); self?.recompute() }), ExplorerMenuItem(title: NL("递减"), checked: !ascending, action: { [weak self] in self?.ascending = false; self?.saveView(group: "sort"); self?.recompute() })]
+    var items = [(NL("名称"), EntrySort.name), (NL("修改日期"), .modified), (NL("创建日期"), .created), (NL("添加日期"), .added), (NL("类型"), .kind), (NL("大小"), .size)].map { name, key in ExplorerMenuItem(title: name, checked: sort == key, action: { [weak self] in self?.sort = key; self?.saveView(group: "sort"); self?.recompute() }) }
+    items += [
+      ExplorerMenuItem(title: NL("递增"), checked: ascending, radio: true, divider: true, action: { [weak self] in self?.ascending = true; self?.saveView(group: "sort"); self?.recompute() }),
+      ExplorerMenuItem(title: NL("递减"), checked: !ascending, radio: true, action: { [weak self] in self?.ascending = false; self?.saveView(group: "sort"); self?.recompute() }),
+    ]
+    items.append(ExplorerMenuItem(title: NL("文件夹优先"), checked: foldersFirst, divider: true, action: { [weak self] in self?.foldersFirst.toggle(); self?.saveView(group: "sort"); self?.recompute() }))
     return items
   }
   func columnMenu() -> [ExplorerMenuItem] {
-    let titles = ["name": NL("名称"), "modified": NL("修改日期"), "created": NL("创建日期"), "kind": NL("类型"), "size": NL("大小")]
+    let titles = ["name": NL("名称"), "modified": NL("修改日期"), "created": NL("创建日期"), "added": NL("添加日期"), "kind": NL("类型"), "size": NL("大小")]
     return detailColumns.order.map { id in
       ExplorerMenuItem(title: titles[id]!, checked: detailColumns.visible.contains(id), enabled: id != "name", action: { [weak self] in
         guard let self, id != "name" else { return }; self.captureColumnWidths()
@@ -1313,6 +1663,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     guard !syncingColumns, isViewLoaded, view.window != nil, mode == .details else { return }
     for column in table.tableColumns { detailColumns.widths[column.identifier.rawValue] = column.width }
     detailColumns.automatic = false; saveView(group: "columns")
+    view.needsLayout = true
   }
   func tableViewColumnDidMove(_ notification: Notification) {
     guard !syncingColumns, isViewLoaded, view.window != nil, mode == .details else { return }
@@ -1323,13 +1674,16 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     var items = [(NL("超大图标"), CGFloat(128)), (NL("大图标"), 64), (NL("中图标"), 48), (NL("小图标"), 32)].enumerated().map { index, option in ExplorerMenuItem(title: option.0, icon: ["viewExtra", "viewLarge", "viewMedium", "viewSmall"][index], checked: mode == .icons && iconSize == option.1, radio: true, shortcut: shortcutHint(["extra-large-icons", "icons", "medium-icons", "small-icons"][index]), action: { [weak self] in self?.setView(.icons, size: option.1) }) }
     for (index, option) in [(NL("列表"), ExplorerLayoutMode.list), (NL("详细信息"), .details), (NL("平铺"), .tiles), (NL("内容"), .content)].enumerated() { items.append(ExplorerMenuItem(title: option.0, icon: ["viewList", "viewDetails", "viewTiles", "viewContent"][index], checked: mode == option.1, radio: true, shortcut: shortcutHint(["list", "details", "tiles", "content"][index]), action: { [weak self] in self?.setView(option.1) })) }
     items.append(ExplorerMenuItem(title: NL("列"), children: columnMenu()))
-    items += [ExplorerMenuItem(title: NL("详细信息窗格"), icon: "panelRight", checked: paneMode == "details", divider: true, action: { [weak self] in self?.togglePane("details") }), ExplorerMenuItem(title: NL("预览窗格"), icon: "panelRight", checked: paneMode == "preview", action: { [weak self] in self?.togglePane("preview") }), ExplorerMenuItem(title: NL("显示"), divider: true, children: [
+    items += [
+      ExplorerMenuItem(title: NL("详细信息窗格"), icon: "panelRight", checked: paneMode == "details", radio: true, divider: true, action: { [weak self] in self?.togglePane("details") }),
+      ExplorerMenuItem(title: NL("预览窗格"), icon: "panelRight", checked: paneMode == "preview", radio: true, action: { [weak self] in self?.togglePane("preview") }),
+      ExplorerMenuItem(title: NL("显示"), divider: true, children: [
       ExplorerMenuItem(title: NL("导航窗格"), icon: "panelLeft", checked: navigationPane, action: { [weak self] in guard let self else { return }; self.navigationPane.toggle(); self.defaults.set(self.navigationPane, forKey: "navigationPane"); self.view.needsLayout = true }),
       ExplorerMenuItem(title: NL("紧凑视图"), icon: "list", checked: compact, divider: true, action: { [weak self] in guard let self else { return }; self.compact.toggle(); self.defaults.set(self.compact, forKey: "compact"); self.updateMode(persist: false) }),
       ExplorerMenuItem(title: NL("项目复选框"), icon: "check", checked: checkboxes, divider: true, action: { [weak self] in guard let self else { return }; self.checkboxes.toggle(); self.defaults.set(self.checkboxes, forKey: "checkboxes"); self.render() }),
       ExplorerMenuItem(title: NL("文件扩展名"), icon: "document", checked: extensions, action: { [weak self] in guard let self else { return }; self.extensions.toggle(); self.defaults.set(self.extensions, forKey: "extensions"); self.render() }),
       ExplorerMenuItem(title: NL("隐藏的项目"), icon: "eye", checked: showHidden, action: { [weak self] in self?.toggleHidden() }),
-    ]), ExplorerMenuItem(title: NL("分组依据"), children: groupingMenu()), ExplorerMenuItem(title: NL("应用到所有文件夹"), divider: true, action: { [weak self] in guard let self else { return }; self.defaults.set(["view": self.mode.rawValue, "iconSize": Int(self.iconSize), "sort": self.sort.rawValue, "ascending": self.ascending, "columns": self.detailColumns.propertyList, "groupBy": self.groupMode.rawValue, "groupNewestFirst": self.groupNewestFirst, "groupFoldersFirst": self.groupFoldersFirst], forKey: "defaultFolderView"); self.savedFolderViews = [:]; self.defaults.set([String: [String: Any]](), forKey: "folderViews") })]; return items
+    ]), ExplorerMenuItem(title: NL("分组依据"), children: groupingMenu()), ExplorerMenuItem(title: NL("应用到所有文件夹"), divider: true, action: { [weak self] in guard let self else { return }; self.defaults.set(["view": self.mode.rawValue, "iconSize": Int(self.iconSize), "sort": self.sort.rawValue, "ascending": self.ascending, "foldersFirst": self.foldersFirst, "columns": self.detailColumns.propertyList, "groupBy": self.groupMode.rawValue, "groupNewestFirst": self.groupNewestFirst, "groupFoldersFirst": self.groupFoldersFirst], forKey: "defaultFolderView"); self.savedFolderViews = [:]; self.defaults.set([String: [String: Any]](), forKey: "folderViews") })]; return items
   }
   private func newMenu() -> [ExplorerMenuItem] {
     [(NL("文件夹"), "folder"), (NL("文本文档"), "txt"), (NL("Word 文档"), "docx"), (NL("Excel 工作簿"), "xlsx"), (NL("PowerPoint 演示文稿"), "pptx")].map { name, kind in
@@ -1338,19 +1692,24 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   }
   private func moreMenu() -> [ExplorerMenuItem] {
     let target = pinTarget(), pinned = target.map { pinnedPaths.contains($0.path) } ?? false
-    return [ExplorerMenuItem(title: NL("打开文件夹…"), icon: "folder", action: { [weak self] in self?.chooseDirectory() }), ExplorerMenuItem(title: pinned ? NL("从快速访问取消固定") : NL("固定到快速访问"), icon: "pin", enabled: target != nil, action: { [weak self] in if let target { self?.togglePin(target) } }), ExplorerMenuItem(title: NL("全选"), shortcut: shortcutHint("select-all"), action: { [weak self] in self?.selectAllFiles() }), ExplorerMenuItem(title: NL("取消选择"), action: { [weak self] in self?.selectedPaths = []; self?.render() }), ExplorerMenuItem(title: NL("撤销"), icon: "undo", enabled: !undoChanges.isEmpty && !busy, divider: true, shortcut: shortcutHint("undo"), action: { [weak self] in self?.undoFiles() }), ExplorerMenuItem(title: NL("重做"), enabled: !redoChanges.isEmpty && !busy, shortcut: shortcutHint("redo"), action: { [weak self] in self?.redoFiles() }), ExplorerMenuItem(title: NL("设置…"), icon: "settings", divider: true, action: { [weak self] in self?.showSettings() })]
+    return [ExplorerMenuItem(title: NL("打开文件夹…"), icon: "folder", action: { [weak self] in self?.chooseDirectory() }), ExplorerMenuItem(title: pinned ? NL("从快速访问取消固定") : NL("固定到快速访问"), icon: "pin", enabled: target != nil, action: { [weak self] in if let target { self?.togglePin(target) } }), ExplorerMenuItem(title: NL("全选"), shortcut: shortcutHint("select-all"), action: { [weak self] in self?.selectAllFiles() }), ExplorerMenuItem(title: NL("全不选"), action: { [weak self] in self?.selectionManager.SelectionChange(.clear) }), ExplorerMenuItem(title: NL("撤销"), icon: "undo", enabled: !undoChanges.isEmpty && !busy, divider: true, shortcut: shortcutHint("undo"), action: { [weak self] in self?.undoFiles() }), ExplorerMenuItem(title: NL("重做"), enabled: !redoChanges.isEmpty && !busy, shortcut: shortcutHint("redo"), action: { [weak self] in self?.redoFiles() }), ExplorerMenuItem(title: NL("选项"), icon: "settings", divider: true, action: { [weak self] in self?.showSettings() })]
   }
   func contextItems() -> [ExplorerMenuItem] {
+    fileContextItems() + (desktop?.menuItems() ?? [])
+  }
+  private func fileContextItems() -> [ExplorerMenuItem] {
     let chosen = selectedEntries(), first = selectedEntries().first
     let canPaste = !busy && writable && (!clipboard.isEmpty || filePasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]))
     let refresh = ExplorerMenuItem(title: NL("刷新"), icon: "refresh", shortcut: shortcutHint("refresh"), action: { [weak self] in self?.executeAction("refresh") })
-    let hidden = ExplorerMenuItem(title: showHidden ? NL("不显示隐藏项目") : NL("显示隐藏的项目"), checked: showHidden, action: { [weak self] in self?.toggleHidden() })
+    let hidden = ExplorerMenuItem(title: NL("隐藏的项目"), checked: showHidden,
+                                  selectionPlacement: viewingTrash ? .separateColumn : .iconColumn,
+                                  action: { [weak self] in self?.toggleHidden() })
     if viewingTrash {
       var items: [ExplorerMenuItem] = []
       if !chosen.isEmpty {
         items += [ExplorerMenuItem(title: NL("还原"), icon: "undo", enabled: !busy, action: { [weak self] in self?.restoreFromTrash(choose: false) }), ExplorerMenuItem(title: NL("还原到…"), icon: "folder", enabled: !busy, action: { [weak self] in self?.restoreFromTrash(choose: true) })]
       }
-      items.append(ExplorerMenuItem(title: NL("清空回收站…"), icon: "trash", enabled: !busy, action: { [weak self] in self?.emptySystemTrash() }))
+      items.append(ExplorerMenuItem(title: NL("清空回收站"), icon: "trash", enabled: !busy, action: { [weak self] in self?.emptySystemTrash() }))
       if let first {
         items += [ExplorerMenuItem(title: first.isDirectory ? NL("打开") : NL("快速查看"), icon: "folder", action: { [weak self] in if first.isDirectory { self?.openSelected() } else { self?.previewSelected() } }), ExplorerMenuItem(title: NL("复制"), icon: "copy", shortcut: shortcutHint("copy"), action: { [weak self] in self?.copySelection(cut: false) })]
       }
@@ -1371,17 +1730,16 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
         }
         items.append(ExplorerMenuItem(title: NL("快速查看"), icon: "eye", shortcut: shortcutHint("quick-look"), action: { [weak self] in self?.previewSelected() }))
       } else {
-        items += [ExplorerMenuItem(title: NL("在新标签页中打开"), icon: "plus", action: { [weak self] in self?.openTab(at: first.url) }), ExplorerMenuItem(title: NL("在终端中打开"), icon: "terminal", action: { [weak self] in self?.openTerminal(at: first.url) })]
+        items += [ExplorerMenuItem(title: NL("在新选项卡中打开"), icon: "plus", action: { [weak self] in self?.openTab(at: first.url) }), ExplorerMenuItem(title: NL("在终端中打开"), icon: "terminal", action: { [weak self] in self?.openTerminal(at: first.url) })]
       }
       items += [
-        ExplorerMenuItem(title: NL("压缩为 ZIP"), icon: "archive", enabled: !busy, action: { [weak self] in self?.compressSelection() }),
+        ExplorerMenuItem(title: NL("压缩为 ZIP 文件"), icon: "archive", enabled: !busy, action: { [weak self] in self?.compressSelection() }),
         ExplorerMenuItem(title: NL("剪切"), icon: "scissors", enabled: !busy, shortcut: shortcutHint("cut"), action: { [weak self] in self?.copySelection(cut: true) }),
         ExplorerMenuItem(title: NL("复制"), icon: "copy", shortcut: shortcutHint("copy"), action: { [weak self] in self?.copySelection(cut: false) }),
         ExplorerMenuItem(title: NL("复制文件地址"), icon: "copy", action: { [weak self] in self?.copyPaths() }),
         ExplorerMenuItem(title: NL("Finder 标签…"), icon: "tag", enabled: !busy, action: { [weak self] in self?.editFinderTags() }),
         ExplorerMenuItem(title: NL("重命名"), icon: "rename", enabled: chosen.count == 1 && !busy, shortcut: shortcutHint("rename"), action: { [weak self] in self?.renameSelected() }),
         ExplorerMenuItem(title: NL("批量重命名"), icon: "rename", enabled: chosen.count >= 2 && !busy, action: { [weak self] in self?.batchRenameSelected() }),
-        ExplorerMenuItem(title: NL("共享"), icon: "share", action: { [weak self] in self?.shareSelected() }),
         ExplorerMenuItem(title: deletionTitle, icon: "trash", enabled: !busy && !networkDeletionHint, shortcut: shortcutHint("trash"), action: { [weak self] in self?.trashSelected() })]
       if first.isDirectory, !isCloudLocation(first.url) {
         items.append(ExplorerMenuItem(title: pinnedPaths.contains(first.url.path) ? NL("从快速访问取消固定") : NL("固定到快速访问"), icon: "pin", divider: true, action: { [weak self] in self?.togglePin(first.url) }))
@@ -1402,18 +1760,44 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     }
     return items
   }
-  private func showContext(_ event: NSEvent) {
+  private func showContext(at point: NSPoint) {
     guard let window = view.window else { return }
     let items = contextItems()
-    let quickNames = viewingTrash || selectedPaths.isEmpty ? [] : [NL("剪切"), NL("复制"), NL("重命名"), NL("移到回收站")]
+    let quickNames = viewingTrash || selectedPaths.isEmpty ? [] : [NL("剪切"), NL("复制"), NL("重命名"), deletionTitle]
     let quick = quickNames.compactMap { name in items.first { $0.title == name } }
-    ExplorerMenu.show(items.filter { !quickNames.contains($0.title) }, at: window.convertPoint(toScreen: event.locationInWindow), owner: window, quickActions: quick)
+    ExplorerMenu.show(items.filter { !quickNames.contains($0.title) }, at: window.convertPoint(toScreen: point), owner: window, quickActions: quick)
   }
 
-  private func togglePane(_ name: String) { paneMode = paneMode == name ? "" : name; defaults.set(paneMode, forKey: "paneMode"); updatePane(); updateStatus(); view.needsLayout = true }
+  private func showKeyboardContext() -> Bool {
+    guard !fileScroll.isHidden, NativeSelection.canHandle(content),
+          let document = fileScroll.documentView, let responder = view.window?.firstResponder as? NSView,
+          responder === document || responder.isDescendant(of: document) else { return false }
+    let viewport = content.fileViewport
+    guard !viewport.isEmpty else { return false }
+
+    let focused = selectionManager.focusedRow(fallback: nil).flatMap { entryIndex(at: $0) == nil ? nil : $0 }
+    if let row = focused ?? selectedRows.first, let index = entryIndex(at: row), let frame = itemFrame(index) {
+      if selectedEntryCount == 0 { selectionManager.SelectionChange(at: row, modifiers: []) }
+      if !document.visibleRect.intersects(frame) { document.scrollToVisible(frame) }
+      let visibleItem = document.convert(frame, to: content).intersection(viewport)
+      if !visibleItem.isEmpty {
+        let point = content.convert(NSPoint(x: visibleItem.minX + min(16, visibleItem.width / 2), y: visibleItem.midY), to: nil)
+        itemActionsManager.HandleInputEvent(.contextMenu(point))
+        return true
+      }
+    }
+
+    let point = content.convert(NSPoint(x: viewport.minX + min(8, viewport.width / 2), y: viewport.minY + min(8, viewport.height / 2)), to: nil)
+    itemActionsManager.HandleInputEvent(.contextMenu(point))
+    return true
+  }
+
+  private func togglePane(_ name: String) { if desktop != nil { return }; paneMode = paneMode == name ? "" : name; defaults.set(paneMode, forKey: "paneMode"); updatePane(); updateStatus(); view.needsLayout = true }
   private func updatePane() {
-    let selected = selectedEntries()
-    paneEntry = !stopped && paneMode == "details" && selected.count == 1 && NativeFilePreview.supports(selected[0]) ? selected[0] : nil
+    let count = selectedEntryCount
+    let index = selectedRows.first.flatMap(entryIndex) ?? selectedHiddenEntries.first
+    let single = count == 1 ? index.map { entries[$0] } : nil
+    paneEntry = !stopped && paneMode == "details" ? single.flatMap { NativeFilePreview.supports($0) ? $0 : nil } : nil
     if paneReadEntry != paneEntry { paneReadTask?.cancel() }
     if panePreview?.0 != paneEntry { panePreview = nil }
     detailsPreview?.previewItem = nil; detailsPreview?.removeFromSuperview(); detailsPreview = nil
@@ -1423,7 +1807,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     let close = ExplorerButton(icon: "close") { [weak self] in self?.paneMode = ""; self?.defaults.set("", forKey: "paneMode"); self?.updatePane(); self?.updateStatus(); self?.view.needsLayout = true }; close.identifier = NSUserInterfaceItemIdentifier("close"); pane.addSubview(close)
     paneScroll.documentView = paneBody; paneScroll.hasVerticalScroller = true; paneScroll.autohidesScrollers = true; paneScroll.drawsBackground = false
     pane.addSubview(paneScroll)
-    if selected.count == 1, let entry = selected.first {
+    if let entry = single {
       let name = label(entry.name, size: 15); name.font = .systemFont(ofSize: 15, weight: .semibold); name.identifier = NSUserInterfaceItemIdentifier("name"); paneBody.addSubview(name)
       if paneMode == "preview", !entry.isDirectory, let preview = QLPreviewView(frame: .zero, style: .normal) {
         preview.previewItem = entry.url as NSURL; paneBody.addSubview(preview); detailsPreview = preview
@@ -1441,11 +1825,10 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       let quick = ExplorerButton(title: NL("快速查看")) { [weak self] in self?.previewSelected() }
       quick.identifier = NSUserInterfaceItemIdentifier("quick-look"); paneBody.addSubview(quick)
     } else {
-      let text = selected.isEmpty ? (paneMode == "preview" ? NL("未选择项目") : locationLabel(directory)) : NL("已选择 {0} 个项目", selected.count)
+      let text = count == 0 ? (paneMode == "preview" ? NL("未选择项目") : locationLabel(directory)) : NL("已选择 {0} 个项目", count)
       let name = label(text, size: 15); name.identifier = NSUserInterfaceItemIdentifier("empty"); paneBody.addSubview(name)
-      if selected.count > 1, paneMode == "details" {
-        let size = selected.filter { !$0.isDirectory }.reduce(Int64(0)) { $0 + $1.size }
-        let total = label(NL("文件大小合计 {0}", ExplorerFormat.size(size)), size: 12, color: ExplorerPalette.secondary)
+      if count > 1, paneMode == "details" {
+        let total = label(NL("文件大小合计 {0}", ExplorerFormat.size(selectedBytes)), size: 12, color: ExplorerPalette.secondary)
         total.identifier = NSUserInterfaceItemIdentifier("total"); paneBody.addSubview(total)
       }
     }
@@ -1470,7 +1853,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   private func showPaneText(_ result: NativeFilePreview) {
     guard let text = result.text else { return }
     let preview = NSTextView(); preview.string = text; preview.isEditable = false; preview.font = .monospacedSystemFont(ofSize: 11, weight: .regular); preview.textColor = ExplorerPalette.text; preview.backgroundColor = ExplorerPalette.surface
-    let scroll = NSScrollView(); scroll.documentView = preview; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.identifier = NSUserInterfaceItemIdentifier("text-preview"); paneBody.addSubview(scroll)
+    let scroll = ExplorerScrollView(); scroll.documentView = preview; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.identifier = NSUserInterfaceItemIdentifier("text-preview"); paneBody.addSubview(scroll)
     let heading = label(NL("内容预览"), size: 12); heading.identifier = NSUserInterfaceItemIdentifier("text-heading"); paneBody.addSubview(heading)
     if result.truncated { let note = label(NL("仅显示前 16 KB"), size: 11, color: ExplorerPalette.secondary); note.identifier = NSUserInterfaceItemIdentifier("text-limit"); paneBody.addSubview(note) }
   }
@@ -1568,20 +1951,13 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     }
     guard let field else { return }
     renamingEntry = entry; renameField = field; field.identifier = NSUserInterfaceItemIdentifier(entry.id)
-    field.stringValue = entry.name; field.isEditable = true; field.isSelectable = true; field.isBordered = true; field.drawsBackground = true; field.backgroundColor = ExplorerPalette.surface; field.focusRingType = .none
+    field.stringValue = entry.name; field.isEditable = true; field.isSelectable = true; field.isBordered = true; field.drawsBackground = true; field.backgroundColor = ExplorerPalette.surface; field.textColor = ExplorerPalette.text; field.focusRingType = .none
+    field.cell?.usesSingleLineMode = true
     field.delegate = self; field.target = self; field.action = #selector(commitInlineRename)
     field.superview?.needsLayout = true; field.superview?.layoutSubtreeIfNeeded()
     view.window?.makeFirstResponder(field)
     let stem = entry.isDirectory || entry.url.pathExtension.isEmpty ? entry.name : entry.url.deletingPathExtension().lastPathComponent
     if let editor = field.currentEditor() as? NSTextView {
-      if mode == .details, let font = field.font {
-        let height = NSLayoutManager().defaultLineHeight(for: font)
-        let centered = NSRect(x: 2, y: (field.bounds.height - height) / 2, width: editor.bounds.width, height: height)
-        if let clip = editor.superview as? NSClipView {
-          clip.frame = field.convert(centered, to: clip.superview)
-          editor.frame = NSRect(origin: .zero, size: centered.size)
-        }
-      }
       editor.setSelectedRange(NSRange(location: 0, length: (stem as NSString).length))
     }
   }
@@ -1609,7 +1985,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   private func cancelInlineRename() {
     guard let field = renameField else { renamingEntry = nil; return }
     renamingEntry = nil; renameField = nil; field.delegate = nil; field.target = nil; field.action = nil
-    field.abortEditing(); field.isEditable = false; field.isSelectable = false; field.isBordered = false; field.drawsBackground = false; field.superview?.needsLayout = true
+    field.abortEditing(); field.cell?.usesSingleLineMode = false; field.isEditable = false; field.isSelectable = false; field.isBordered = false; field.drawsBackground = false; field.superview?.needsLayout = true
   }
   @objc private func commitInlineRename() {
     guard let entry = renamingEntry, let field = renameField, field.identifier?.rawValue == entry.id else { cancelInlineRename(); return }
@@ -1650,22 +2026,34 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     guard !busy, writable else { return }; readClipboard()
     let sources = clipboard, target = directory, move = isCut, version = clipboardChange
     guard !sources.isEmpty else { return }
-    runTransferOperation(completion: { [weak self] result in
+    runFileTransfer(sources, to: target, move: move, completion: { [weak self] result in
       guard let self, move, self.clipboardChange == version else { return }
       let moved = Set((result.consumedMoveSources + result.succeeded.filter { sources.contains($0) }).map(\.path))
       self.clipboard.removeAll { moved.contains($0.path) }; if self.clipboard.isEmpty { self.isCut = false }
       if self.filePasteboard.changeCount == version { self.writeClipboard() }
-    }) { control in FileActions.transfer(sources, to: target, move: move, control: control) }
+    })
   }
   // Cached mount classification keeps menu/selection updates free of network I/O.
-  var deletionNetworkLocation: (URL) -> Bool? = NativeFileFailure.networkLocation
+  var deletionNetworkLocation: ((URL) -> Bool?)? {
+    didSet { selectedNetworkRows = networkRows(in: selectedRows); updateHiddenNetwork() }
+  }
 #if EXPLORER_DELETION_TESTS
   var prepareDeletionItems: @Sendable ([URL]) throws -> [PreparedDeletion] = PreparedDeletion.prepare
   var customChooseApplication: ((NSWindow, [URL], @escaping (URL?, Bool) -> Void) -> Void)?
   var customOpenApplication: (([URL], URL) -> Void)?
 #endif
-  private var networkDeletionHint: Bool { selectedEntries().contains { deletionNetworkLocation($0.url) == true } }
-  private var deletionTitle: String { networkDeletionHint ? NL("删除") : NL("移到回收站") }
+  private func networkRows(in rows: IndexSet) -> IndexSet {
+    guard !rows.isEmpty else { return [] }
+    let networkLocation = deletionNetworkLocation ?? NativeFileFailure.networkLocationSnapshot()
+    return IndexSet(rows.filter { row in entryIndex(at: row).map { networkLocation(entries[$0].url) == true } ?? false })
+  }
+  private func updateHiddenNetwork() {
+    guard !selectedHiddenEntries.isEmpty else { selectedHiddenNetwork = false; return }
+    let networkLocation = deletionNetworkLocation ?? NativeFileFailure.networkLocationSnapshot()
+    selectedHiddenNetwork = selectedHiddenEntries.contains { networkLocation(entries[$0].url) == true }
+  }
+  private var networkDeletionHint: Bool { selectedHiddenNetwork || !selectedNetworkRows.isEmpty }
+  private var deletionTitle: String { NL("删除") }
   private func trashSelected() {
     let sources = selectedEntries().map(\.url)
     guard !busy, !sources.isEmpty, !viewingTrash, let window = view.window else { return }
@@ -1683,7 +2071,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
           if !removed.isEmpty { self.writeClipboard() }
         }
         if let index = self.tabs.firstIndex(where: { $0.id == origin }), self.tabs[index].directory == originDirectory {
-          self.tabs[index].selectedPaths = Set(sources.filter { !removed.contains($0.path) }.map(\.path))
+          self.recordOperationSelection(Set(sources.filter { !removed.contains($0.path) }.map(\.path)), tab: index)
         }
       }) {
         var succeeded: [URL] = [], errors: [String] = [], changes: [FileActionChange] = []
@@ -1776,7 +2164,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       do {
         let change = try await Task.detached { try operation() }.value; guard let self else { return }
         self.recordChanges([change]); self.message = NL("已完成"); self.busy = false
-        if let index = self.tabs.firstIndex(where: { $0.id == origin }), self.tabs[index].directory == originDirectory { self.tabs[index].selectedPaths = [change.destination.path] }
+        if let index = self.tabs.firstIndex(where: { $0.id == origin }), self.tabs[index].directory == originDirectory { self.recordOperationSelection([change.destination.path], tab: index) }
         if self.tabs[self.activeTab].id == origin && self.directory == originDirectory { self.pendingRename = beginRename ? change.destination.path : nil; self.reload() } else { self.updateStatus() }
       }
       catch { self?.busy = false; self?.operationError = self?.errorMessage(error); self?.message = ""; self?.render() }
@@ -1794,7 +2182,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       completion?(result)
       self.operationError = result.errors.isEmpty ? nil : result.errors.joined(separator: "\n")
       self.busy = false; self.message = result.errors.isEmpty ? (result.transfers.contains { $0.method == .serverSideCopy } ? NL("已完成（服务端复制）") : NL("已完成")) : result.errors.prefix(2).joined(separator: "；")
-      if selectResults, let index = self.tabs.firstIndex(where: { $0.id == origin }), self.tabs[index].directory == originDirectory { self.tabs[index].selectedPaths = Set(result.succeeded.map(\.path)) }
+      if selectResults, let index = self.tabs.firstIndex(where: { $0.id == origin }), self.tabs[index].directory == originDirectory { self.recordOperationSelection(Set(result.succeeded.map(\.path)), tab: index) }
       if self.tabs[self.activeTab].id == origin && self.directory == originDirectory { self.reload() } else { self.updateStatus() }
     }
   }
@@ -1819,7 +2207,6 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       render()
     }
   }
-  private func shareSelected() { let urls = selectedEntries().map(\.url); guard !urls.isEmpty, let button = commands["share"] else { return }; NSSharingServicePicker(items: urls).show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
   private func openSystemLocation(_ name: String) {
     if name == "airdrop" { NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app/Contents/Applications/AirDrop.app")) }
     else { askName(title: NL("连接服务器"), value: "smb://") { [weak self] value in self?.connectServer(value) } }
@@ -2001,7 +2388,8 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       "Command+Shift+C": { [weak self] in self?.navigate(to: URL(string: "explorer://computer")!) },
       "Command+Alt+S": { [weak self] in guard let self else { return }; self.navigationPane.toggle(); self.defaults.set(self.navigationPane, forKey: "navigationPane"); self.view.needsLayout = true },
     ]
-    if let action = fixed[ExplorerShortcuts.key(event)] { action(); return nil }
+    let key = ExplorerShortcuts.key(event)
+    if let action = fixed[key] { action(); return nil }
     let editing = view.window?.firstResponder is NSTextView
     if [115, 119, 123, 124, 125, 126].contains(event.keyCode),
        event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
@@ -2013,7 +2401,9 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     }
     if event.keyCode == 49, !editing, handleTypeahead(event) { return nil }
     guard let action = ExplorerShortcuts.match(event, overrides: shortcutOverrides) else {
-      if !editing, ExplorerShortcuts.actions.contains(where: { shortcutOverrides[$0.id] != nil && $0.defaults.contains(ExplorerShortcuts.key(event)) }) { return nil }
+      if key == "F4" { addressBar.ShowAddressHistory(); return nil }
+      if key == "Shift+F10", showKeyboardContext() { return nil }
+      if !editing, ExplorerShortcuts.actions.contains(where: { shortcutOverrides[$0.id] != nil && $0.defaults.contains(key) }) { return nil }
       if !editing, handleTypeahead(event) { return nil }
       return event
     }
@@ -2024,7 +2414,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   }
   @discardableResult
   func handleTypeahead(_ event: NSEvent) -> Bool {
-    guard !loading, !showsLoadingPlaceholder, !entries.isEmpty else { return false }
+    guard !loading, !entries.isEmpty else { return false }
     if renamingEntry != nil || view.window.map({ ExplorerDialogs.isPresenting(in: $0) || $0.attachedSheet != nil }) == true { return false }
     if view.window?.firstResponder is NSTextView { return false }
     let candidates: [TypeaheadCandidate] = displayRows.indices.compactMap { row in
@@ -2037,21 +2427,12 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     return true
   }
   private func applyTypeaheadSelection(row: Int, entry: FileEntry) {
-    selectedPaths = [entry.id]
+    selectionManager.SelectionChange(at: row, modifiers: [])
     if mode == .details {
-      table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
       table.scrollRowToVisible(row)
-      table.setSelectionCursor(row)
       view.window?.makeFirstResponder(table)
     } else {
       let path = IndexPath(item: row, section: 0)
-      let previous = collection.selectionIndexPaths
-      syncingSelection = true
-      collection.selectionIndexPaths = [path]
-      collection.delegate?.collectionView?(collection, didDeselectItemsAt: previous.subtracting([path]))
-      collection.delegate?.collectionView?(collection, didSelectItemsAt: [path])
-      syncingSelection = false
-      collection.setSelectionCursor(row)
       collection.scrollToItems(at: [path], scrollPosition: .nearestHorizontalEdge.union(.nearestVerticalEdge))
       view.window?.makeFirstResponder(collection)
     }
@@ -2064,7 +2445,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     case "settings": showSettings()
     case "properties": showProperties()
     case "rename": renameSelected()
-    case "open": openSelected()
+    case "open": itemActionsManager.HandleInputEvent(.activate)
     case "copy": copySelection(cut: false)
     case "cut": copySelection(cut: true)
     case "paste": pasteFiles()
@@ -2072,7 +2453,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     case "redo": redoFiles()
     case "move-here":
       clipboard = (filePasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []; clipboardChange = filePasteboard.changeCount; isCut = true; pasteFiles()
-    case "duplicate": guard writable else { return }; let sources = selectedEntries().map(\.url), target = directory; runTransferOperation { control in FileActions.transfer(sources, to: target, move: false, control: control) }
+    case "duplicate": guard writable else { return }; let sources = selectedEntries().map(\.url), target = directory; runFileTransfer(sources, to: target, move: false)
     case "select-all": selectAllFiles()
     case "new-folder": createEntry(directory: true)
     case "trash": trashSelected()
@@ -2121,7 +2502,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     }
   }
   func syncMenuShortcuts() {
-    let mapping: [Selector: String] = [#selector(undo(_:)): "undo", #selector(redo(_:)): "redo", #selector(newTab): "new-tab", #selector(closeTab as () -> Void): "close-tab", #selector(openSelected): "open", #selector(previewSelected): "quick-look", #selector(back): "back", #selector(forward): "forward", #selector(up): "parent", #selector(focusAddress): "address", #selector(focusSearch): "search", #selector(reload): "refresh"]
+    let mapping: [Selector: String] = [#selector(undo(_:)): "undo", #selector(redo(_:)): "redo", #selector(newTab): "new-tab", #selector(ApplicationDelegate.closeCurrentWindow): "close-tab", #selector(openSelected): "open", #selector(previewSelected): "quick-look", #selector(back): "back", #selector(forward): "forward", #selector(up): "parent", #selector(focusAddress): "address", #selector(focusSearch): "search", #selector(reload): "refresh"]
     for menu in NSApp.mainMenu?.items.compactMap(\.submenu) ?? [] {
       for item in menu.items {
         guard let action = item.action, let id = mapping[action] else { continue }
@@ -2144,36 +2525,65 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   }
   private func dropOperation(_ info: NSDraggingInfo, target: URL, fromTab: Bool = false) -> NSDragOperation {
     guard !busy, fromTab || writable, target.isFileURL,
-          target.path != home.appendingPathComponent(".Trash").path, !target.path.hasPrefix(home.appendingPathComponent(".Trash").path + "/"), !target.pathComponents.contains(".Trashes"),
+          target.path != home.appendingPathComponent(".Trash").path, !target.path.hasPrefix(home.appendingPathComponent(".Trash").path + "/"), !target.pathComponents.contains(".Trashes") else { return [] }
+    if ArchiveDrag.source(of: info) != nil { return .copy }
+    guard
           let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty,
           !urls.contains(where: { $0.standardizedFileURL.path == target.standardizedFileURL.path }) else { return [] }
     return NSEvent.modifierFlags.contains(.option) || !info.draggingSourceOperationMask.contains(.move) ? .copy : .move
   }
+
+  private func fileDropTarget(_ info: NSDraggingInfo, in document: any FilePaneDocument) -> (row: Int?, url: URL)? {
+    let point = info.draggingLocation
+    guard content.scroll.documentView === document, content.fileViewport.contains(content.convert(point, from: nil)) else { return nil }
+    if case let .file(row) = document.selectableItem(at: document.convert(point, from: nil)),
+       let index = entryIndex(at: row), entries[index].isDirectory, !entries[index].isPackage {
+      return (row, entries[index].url)
+    }
+    return (nil, directory)
+  }
+
   func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation operation: NSTableView.DropOperation) -> NSDragOperation {
-    let target = entryIndex(at: row).flatMap { entries[$0].isDirectory && !entries[$0].isPackage ? entries[$0].url : nil }
-    tableView.setDropRow(target == nil ? -1 : row, dropOperation: .on)
-    return dropOperation(info, target: target ?? directory)
+    let target = fileDropTarget(info, in: table)
+    let result = target.map { dropOperation(info, target: $0.url) } ?? []
+    tableView.draggingDestinationFeedbackStyle = result.isEmpty ? .none : .regular
+    if !result.isEmpty { tableView.setDropRow(target?.row ?? -1, dropOperation: .on) }
+    return result
   }
   func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation operation: NSTableView.DropOperation) -> Bool {
-    let target = entryIndex(at: row).flatMap { entries[$0].isDirectory && !entries[$0].isPackage ? entries[$0].url : nil } ?? directory
-    return acceptFiles(info, at: target)
+    guard let target = fileDropTarget(info, in: table) else { return false }
+    return acceptFiles(info, at: target.url)
   }
   func collectionView(_ collectionView: NSCollectionView, validateDrop info: NSDraggingInfo, proposedIndexPath index: AutoreleasingUnsafeMutablePointer<NSIndexPath>, dropOperation operation: UnsafeMutablePointer<NSCollectionView.DropOperation>) -> NSDragOperation {
-    let row = index.pointee.item
-    let target = entryIndex(at: row).flatMap { entries[$0].isDirectory && !entries[$0].isPackage ? entries[$0].url : nil }
-    operation.pointee = target == nil ? .before : .on
-    return dropOperation(info, target: target ?? directory)
+    let target = fileDropTarget(info, in: collection)
+    let result = target.map { dropOperation(info, target: $0.url) } ?? []
+    let highlighted = result.isEmpty ? nil : target?.row.map { IndexPath(item: $0, section: 0) }
+    for item in collectionView.visibleItems() where item.highlightState == .asDropTarget && collectionView.indexPath(for: item) != highlighted {
+      item.highlightState = .none
+    }
+    guard !result.isEmpty else { return [] }
+    index.pointee = (highlighted ?? IndexPath(item: displayRows.count, section: 0)) as NSIndexPath
+    operation.pointee = highlighted == nil ? .before : .on
+    return result
   }
   func collectionView(_ collectionView: NSCollectionView, acceptDrop info: NSDraggingInfo, indexPath: IndexPath, dropOperation operation: NSCollectionView.DropOperation) -> Bool {
-    let row = indexPath.item
-    let target = operation == .on ? (entryIndex(at: row).flatMap { entries[$0].isDirectory && !entries[$0].isPackage ? entries[$0].url : nil } ?? directory) : directory
-    return acceptFiles(info, at: target)
+    guard let target = fileDropTarget(info, in: collection) else { return false }
+    return acceptFiles(info, at: target.url)
   }
   private func acceptFiles(_ info: NSDraggingInfo, at target: URL, fromTab: Bool = false) -> Bool {
     let operation = dropOperation(info, target: target, fromTab: fromTab)
+    guard !operation.isEmpty else { return false }
+    if let drag = ArchiveDrag.source(of: info) {
+      let archive = drag.archive, members = drag.members
+      runOperation {
+        do { return try NativeArchives.extractDragged(archive, members: members, to: target) }
+        catch { return FileActionResult(succeeded: [], errors: [error.localizedDescription], changes: []) }
+      }
+      return true
+    }
     let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-    guard !urls.isEmpty, !operation.isEmpty else { return false }
-    runTransferOperation { control in FileActions.transfer(urls, to: target, move: operation == .move, control: control) }; return true
+    guard !urls.isEmpty else { return false }
+    runFileTransfer(urls, to: target, move: operation == .move); return true
   }
   func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) { finishedDragging(operation) }
   func collectionView(_ collectionView: NSCollectionView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, dragOperation operation: NSDragOperation) { finishedDragging(operation) }
@@ -2188,7 +2598,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     needsFullDiskAccess = failure.offersPrivacySettings
     return failure.message
   }
-  deinit { paneReadTask?.cancel(); vcsTask?.cancel(); reconnectTask?.cancel(); groupingTimer?.invalidate(); vcsTimer?.invalidate(); if let focusObserver { NotificationCenter.default.removeObserver(focusObserver) }; preferencesWork?.cancel(); if let preferencesObserver { NotificationCenter.default.removeObserver(preferencesObserver) }; loadTask?.cancel(); queryTask?.cancel(); searchTask?.cancel(); automaticRead?.cancel(); refreshWork?.cancel(); if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }; if let paletteObserver { NotificationCenter.default.removeObserver(paletteObserver) }; if let settingsObserver { NotificationCenter.default.removeObserver(settingsObserver) } }
+  deinit { paneReadTask?.cancel(); vcsTask?.cancel(); reconnectTask?.cancel(); groupingTimer?.invalidate(); vcsTimer?.invalidate(); if let focusObserver { NotificationCenter.default.removeObserver(focusObserver) }; preferencesWork?.cancel(); if let preferencesObserver { NotificationCenter.default.removeObserver(preferencesObserver) }; loadTask?.cancel(); queryTask?.cancel(); searchTask?.cancel(); automaticRead?.cancel(); refreshWork?.cancel(); if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }; if let paletteObserver { NotificationCenter.default.removeObserver(paletteObserver) }; if let settingsObserver { NotificationCenter.default.removeObserver(settingsObserver) } }
 }
 
 
@@ -2332,7 +2742,7 @@ extension BrowserController {
   func copySession(from source: BrowserController) {
     source.rememberLocationState()
     tabs = source.tabs; activeTab = source.activeTab; home = source.home
-    prepareLocationState(tabs[activeTab].locationStates[tabs[activeTab].index] ?? BrowserLocationState(selection: selectedPaths))
+    prepareLocationState(tabs[activeTab].locationStates[tabs[activeTab].index] ?? BrowserLocationState())
     testTrashDirectory = source.testTrashDirectory; filePasteboard = source.filePasteboard
     undoChanges = source.undoChanges; redoChanges = source.redoChanges; paneMode = source.paneMode; operationError = source.operationError
     restoreView(directory)
@@ -2408,6 +2818,19 @@ extension BrowserController {
 struct ExternalOpenGroup {
   let directory: URL
   var selection: [URL] = []
+
+  var initialTab: BrowserTab {
+    BrowserTab(history: [directory.standardizedFileURL], locationStates: [0: locationState()])
+  }
+
+  func locationState(preserving state: BrowserLocationState = BrowserLocationState()) -> BrowserLocationState {
+    let parent = directory.standardizedFileURL
+    let paths = selection.map { parent.appendingPathComponent($0.lastPathComponent).path }
+    guard let first = paths.first else { return state }
+    var state = state
+    state.requestedPaths = Set(paths); state.revealPath = first
+    return state
+  }
 }
 
 extension BrowserController {
@@ -2434,9 +2857,7 @@ extension BrowserController {
     navigate(to: group.directory)
     guard !group.selection.isEmpty else { return }
     // Replaces the state navigate prepared, which would otherwise reveal the previous folder.
-    let paths = group.selection.map { directory.appendingPathComponent($0.lastPathComponent).path }
-    var state = pendingLocationState ?? BrowserLocationState()
-    state.selection = Set(paths); state.revealPath = paths[0]
+    let state = group.locationState(preserving: pendingLocationState ?? BrowserLocationState())
     tabs[activeTab].locationStates[tabs[activeTab].index] = state
     prepareLocationState(state)
   }

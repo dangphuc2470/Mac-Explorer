@@ -87,7 +87,30 @@ enum NativeLatestChecks {
     try expect(try Data(contentsOf: rootFile) == content && Data(contentsOf: childFile) == content, "Native archive window operations preserve source files")
     window.setContentSize(NSSize(width: 650, height: 380)); body.layoutSubtreeIfNeeded()
     try expect(extractAll.frame.minX >= 0 && extractAll.frame.maxX <= body.bounds.width && table.enclosingScrollView!.frame.height > 150, "Archive controls fit the minimum window size")
-    controller.close()
+    table.deselectAll(nil)
+    let first = table.rect(ofRow: 0), last = table.rect(ofRow: 1)
+    let start = table.convert(NSPoint(x: last.maxX - 12, y: last.maxY + 10), to: nil)
+    let end = table.convert(NSPoint(x: first.minX + 40, y: first.midY), to: nil)
+    func mouse(_ type: NSEvent.EventType, at point: NSPoint) throws -> NSEvent {
+      guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                           windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else {
+        throw NativeSmoke.Failure(description: "Cannot create archive marquee event")
+      }
+      return event
+    }
+    table.mouseDown(with: try mouse(.leftMouseDown, at: start))
+    table.mouseDragged(with: try mouse(.leftMouseDragged, at: end))
+    table.mouseUp(with: try mouse(.leftMouseUp, at: end))
+    try expect(table.selectedRowIndexes == [0, 1], "Archive marquee highlights all intersected rows")
+    let parentBrowser = parent.contentViewController as? BrowserController
+    let parentTabs = parentBrowser?.tabs.map(\.id)
+    window.makeKeyAndOrderFront(nil)
+    guard let closeKey = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime,
+                                         windowNumber: window.windowNumber, context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13) else {
+      throw NativeSmoke.Failure(description: "Cannot create archive close event")
+    }
+    NSApp.sendEvent(closeKey)
+    try expect(!window.isVisible && parent.isVisible && parentBrowser?.tabs.map(\.id) == parentTabs, "Command-W closes the archive preview and preserves browser tabs")
     checks += try await browserPreferencesAndKeys(root: root)
     return checks
   }
@@ -127,25 +150,28 @@ enum NativeLatestChecks {
     try await until { !first.collection.visibleItems().isEmpty && !second.collection.visibleItems().isEmpty }
     func checkHover(_ resolve: () -> (NSView, ExplorerCheckbox)) throws {
       var (view, checkbox) = resolve()
-      guard let event = NSEvent.enterExitEvent(with: .mouseEntered, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: view.window?.windowNumber ?? 0, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil) else { throw NativeSmoke.Failure(description: "Cannot create checkbox hover event") }
-      view.mouseExited(with: event)
+      func hover(_ value: Bool) {
+        (view as? ItemSurface)?.hovered = value
+        (view as? FileRowView)?.hovered = value
+      }
+      hover(false)
       try expect(checkbox.isHidden == (checkbox.state != .on), "Only selected item checkboxes remain visible without hover")
       let frame = checkbox.frame
-      view.mouseEntered(with: event)
+      hover(true)
       try expect(!checkbox.isHidden && checkbox.frame == frame, "Hover reveals the item checkbox without shifting layout")
       if checkbox.state == .on { checkbox.performClick(nil); (view, checkbox) = resolve() }
       checkbox.performClick(nil)
       (view, checkbox) = resolve()
       try expect(checkbox.state == .on, "Hovered checkbox still selects the item")
-      view.mouseExited(with: event)
+      hover(false)
       try expect(!checkbox.isHidden && checkbox.state == .on, "Leaving keeps a checked checkbox visible and preserves selection")
       checkbox.state = .off
       try expect(checkbox.isHidden && checkbox.state == .off, "Programmatic deselection without hover hides the checkbox immediately")
       checkbox.state = .on
       try expect(!checkbox.isHidden, "Programmatic selection reveals the checkbox without hover")
-      checkbox.available = false; view.mouseEntered(with: event)
+      checkbox.available = false; hover(true)
       try expect(checkbox.isHidden, "Disabled item checkboxes stay hidden during hover")
-      view.mouseExited(with: event)
+      hover(false)
     }
     for browser in [first, second] {
       let items = browser.collection.visibleItems().compactMap { $0 as? IconItem }

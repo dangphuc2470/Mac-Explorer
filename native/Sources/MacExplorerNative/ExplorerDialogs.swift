@@ -155,7 +155,7 @@ enum ExplorerDialogs {
     in window: NSWindow,
     theme: String,
     onTheme: @escaping (String) -> Void,
-    toolbar: [String] = ["cut", "copy", "paste", "rename", "share", "trash"],
+    toolbar: [String] = ["cut", "copy", "paste", "rename", "trash"],
     onToolbar: (([String]) -> Void)? = nil,
     shortcutRows: [(String, String)] = [],
     onShortcut: ((String, String) -> Void)? = nil,
@@ -317,7 +317,7 @@ fileprivate final class EDPresentation {
       child.hidesOnDeactivate = false
       child.isFloatingPanel = false
       child.collectionBehavior = [.fullScreenAuxiliary]
-      child.level = parent.level
+      child.level = parent is NativeDesktopWindow ? .normal : parent.level
       child.appearance = parent.effectiveAppearance
     }
     dim.hasShadow = false
@@ -691,6 +691,7 @@ private final class EDNameForm: EDView, NSTextFieldDelegate {
     field.isBordered = false
     field.drawsBackground = false
     field.focusRingType = .none
+    field.cell?.usesSingleLineMode = true
     field.delegate = self
     field.setAccessibilityLabel(title)
     addSubview(label)
@@ -700,7 +701,7 @@ private final class EDNameForm: EDView, NSTextFieldDelegate {
   override func layout() {
     super.layout()
     label.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 18)
-    field.frame = NSRect(x: 10, y: 35, width: max(1, bounds.width - 20), height: 20)
+    field.frame = NSRect(x: 10, y: 29, width: max(1, bounds.width - 20), height: 31)
     extra?.frame = NSRect(x: 0, y: 75, width: bounds.width, height: 20)
   }
   override func draw(_ dirtyRect: NSRect) {
@@ -726,7 +727,7 @@ final class EDBatchRenameForm: EDView, NSTextFieldDelegate {
   private let suffix = ExplorerTextField()
   private let find = ExplorerTextField()
   private let replacement = ExplorerTextField()
-  private let casing = NSPopUpButton()
+  private let casing = ExplorerPopUpButton(frame: .zero, pullsDown: false)
   private let removeBracketed = NSButton(checkboxWithTitle: NL("删除括号内容"), target: nil, action: nil)
   private let sequence = NSButton(checkboxWithTitle: NL("添加数字序列"), target: nil, action: nil)
   private let sequenceStart = ExplorerTextField()
@@ -734,7 +735,7 @@ final class EDBatchRenameForm: EDView, NSTextFieldDelegate {
   private let changeExtension = NSButton(checkboxWithTitle: NL("更改文件扩展名"), target: nil, action: nil)
   private let fileExtension = ExplorerTextField()
   private let preview = edLabel("", size: 12, wraps: true)
-  private let previewScroll = NSScrollView()
+  private let previewScroll = ExplorerScrollView()
   private var previewValid = true
   private let sourceLabel = edLabel(NL("编辑源文件名"))
   private let prefixLabel = edLabel(NL("前缀"))
@@ -769,6 +770,7 @@ final class EDBatchRenameForm: EDView, NSTextFieldDelegate {
       field.font = ExplorerTypography.font()
       field.delegate = self
       field.isBezeled = true
+      field.cell?.usesSingleLineMode = true
       field.setAccessibilityLabel(NL("重命名规则"))
       addSubview(field)
     }
@@ -879,14 +881,13 @@ private final class EDFlow: EDView {
 }
 
 private class EDScrollingBody: EDView {
-  let scroll = NSScrollView()
+  let scroll = ExplorerScrollView()
   let flow = EDFlow()
   var bordered = false
   override init(frame: NSRect = .zero) {
     super.init(frame: frame)
     scroll.hasVerticalScroller = true
     scroll.autohidesScrollers = true
-    scroll.scrollerStyle = .overlay
     scroll.drawsBackground = false
     scroll.borderType = .noBorder
     scroll.documentView = flow
@@ -928,18 +929,27 @@ private final class EDMetadataRow: EDView {
   }
 }
 
-private final class EDPropertyIdentity: EDView {
+final class EDPropertyIdentity: EDView, NSTextFieldDelegate {
   private let image = NSImageView()
   let name = ExplorerTextField()
   init(title: String, icon: NSImage?, editable: Bool = false) {
     super.init(frame: .zero)
     image.image = icon; image.imageScaling = .scaleProportionallyUpOrDown
-    name.stringValue = title; name.isEditable = editable; name.isSelectable = true; name.identifier = .init("property-name"); name.setAccessibilityLabel(NL("名称")); name.isBordered = false; name.drawsBackground = false; name.font = ExplorerTypography.font(); name.textColor = ExplorerPalette.text
+    name.stringValue = title; name.isEditable = editable; name.isSelectable = true; name.identifier = .init("property-name"); name.setAccessibilityLabel(NL("名称")); name.isBordered = false; name.drawsBackground = false; name.focusRingType = .none; name.font = ExplorerTypography.font(); name.textColor = ExplorerPalette.text
+    name.cell?.usesSingleLineMode = true
+    name.delegate = self
     addSubview(image); addSubview(name)
   }
   required init?(coder: NSCoder) { fatalError() }
-  override func layout() { super.layout(); image.frame = NSRect(x: 0, y: 0, width: 42, height: 42); name.frame = NSRect(x: 70, y: 10, width: max(0, bounds.width - 80), height: 22) }
-  override func draw(_ dirtyRect: NSRect) { edBorder(NSRect(x: 60, y: 4, width: max(0, bounds.width - 60), height: 34)); ExplorerPalette.border.setFill(); NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill() }
+  override func layout() { super.layout(); image.frame = NSRect(x: 0, y: 0, width: 42, height: 42); name.frame = NSRect(x: 70, y: 4, width: max(0, bounds.width - 80), height: 34) }
+  override func draw(_ dirtyRect: NSRect) {
+    let input = NSRect(x: 60, y: 4, width: max(0, bounds.width - 60), height: 34)
+    edBorder(input, color: name.currentEditor() == nil ? ExplorerPalette.border : ExplorerPalette.accent)
+    ExplorerPalette.border.setFill()
+    NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
+  }
+  func controlTextDidBeginEditing(_ notification: Notification) { needsDisplay = true }
+  func controlTextDidEndEditing(_ notification: Notification) { needsDisplay = true }
 }
 private final class EDPropertyAttribute: EDView {
   private let label = edLabel(NL("属性")), toggle: EDButton
@@ -1133,8 +1143,8 @@ final class EDSettingsBody: EDView {
   private var shortcutError: NSTextField?
   private var shortcutSave: EDButton?
   private var shortcutReset: EDButton?
-  private let allTools = ["cut", "copy", "paste", "rename", "batchRename", "share", "trash", "airdrop", "terminal", "undo", "refresh"]
-  private let toolLabels = ["cut": NL("剪切"), "copy": NL("复制"), "paste": NL("粘贴"), "rename": NL("重命名"), "batchRename": NL("批量重命名"), "share": NL("共享"), "trash": NL("移到回收站"), "airdrop": NL("隔空投送"), "terminal": NL("在终端中打开"), "undo": NL("撤销"), "refresh": NL("刷新")]
+  private let allTools = ["cut", "copy", "paste", "rename", "batchRename", "trash", "airdrop", "terminal", "undo", "refresh"]
+  private let toolLabels = ["cut": NL("剪切"), "copy": NL("复制"), "paste": NL("粘贴"), "rename": NL("重命名"), "batchRename": NL("批量重命名"), "trash": NL("删除"), "airdrop": NL("隔空投送"), "terminal": NL("在终端中打开"), "undo": NL("撤销"), "refresh": NL("刷新")]
 
   init(theme: String, toolbar: [String], shortcutRows: [(String, String)], onTheme: @escaping (String) -> Void, onToolbar: (([String]) -> Void)?, onShortcut: ((String, String) -> Void)?, shortcutDefaults: [String: String], folderDefaults: [String: String], onFolderDefaults: (([String: String]) -> Void)?, onResetFolders: (() -> Void)?) {
     self.theme = theme
@@ -1339,6 +1349,10 @@ final class EDSettingsBody: EDView {
       extra.onHeightChange = { [weak self] in self?.content.needsLayout = true }
       content.flow.add(favorites) { _ in extra.preferredHeight + 26 }
       if let integration = browser.systemIntegration {
+        let desktopGroup = EDGroup(NL("桌面（实验）")), desktop = NativeDesktopSettingsView(desktop: integration.desktop)
+        desktopGroup.content.addSubview(desktop); desktopGroup.arrange = { desktop.frame = $0 }
+        desktop.onHeightChange = { [weak self] in self?.content.needsLayout = true }
+        content.flow.add(desktopGroup) { _ in desktop.preferredHeight + 26 }
         let group = EDGroup(NL("系统文件查看器（实验）")), system = NativeSystemSettingsView(integration: integration)
         group.content.addSubview(system); group.arrange = { system.frame = $0 }
         system.onHeightChange = { [weak self] in self?.content.needsLayout = true }
@@ -1363,7 +1377,7 @@ final class EDSettingsBody: EDView {
       let layout = EDChoiceRow(title: NL("默认布局"), options: layouts, value: selectedLayout) { [weak self] value in
         guard let self else { return }; let parts = value.split(separator: ":"); self.folderDefaults["view"] = String(parts[0]); if parts.count == 2 { self.folderDefaults["iconSize"] = String(parts[1]) }; self.onFolderDefaults?(self.folderDefaults)
       }
-      let sort = EDChoiceRow(title: NL("默认排序"), options: [(NL("名称"), "name"), (NL("修改日期"), "modified"), (NL("创建日期"), "created"), (NL("类型"), "kind"), (NL("大小"), "size")], value: folderDefaults["sort"] ?? "name") { [weak self] value in guard let self else { return }; self.folderDefaults["sort"] = value; self.onFolderDefaults?(self.folderDefaults) }
+      let sort = EDChoiceRow(title: NL("默认排序"), options: [(NL("名称"), "name"), (NL("修改日期"), "modified"), (NL("创建日期"), "created"), (NL("添加日期"), "added"), (NL("类型"), "kind"), (NL("大小"), "size")], value: folderDefaults["sort"] ?? "name") { [weak self] value in guard let self else { return }; self.folderDefaults["sort"] = value; self.onFolderDefaults?(self.folderDefaults) }
       let direction = EDChoiceRow(title: NL("排序方向"), options: [(NL("递增"), "true"), (NL("递减"), "false")], value: folderDefaults["ascending"] ?? "true") { [weak self] value in guard let self else { return }; self.folderDefaults["ascending"] = value; self.onFolderDefaults?(self.folderDefaults) }
       let reset = EDButton(title: NL("重置所有文件夹"), style: .secondary); reset.onPress = { [weak self] in self?.onResetFolders?() }
       [layout, sort, direction, reset].forEach(group.content.addSubview)
@@ -1403,7 +1417,7 @@ final class EDSettingsBody: EDView {
       let reset = EDButton(title: NL("恢复默认工具栏"), style: .secondary)
       reset.onPress = { [weak self] in
         guard let self else { return }
-        self.toolbar = ["cut", "copy", "paste", "rename", "share", "trash"]
+        self.toolbar = ["cut", "copy", "paste", "rename", "trash"]
         onToolbar(self.toolbar)
         self.select(1)
       }
@@ -1541,7 +1555,7 @@ final class EDSettingsBody: EDView {
       }
       return 30
     }
-    let copyright = edLabel("© 2026 qixiaoyu27 · GPL-3.0-only", size: 12)
+    let copyright = edLabel("© 2026 qixiaoyu27 · AGPL-3.0-only", size: 12)
     copyright.textColor = ExplorerPalette.secondary; copyright.alignment = .center
     content.flow.add(copyright) { _ in 24 }
   }
