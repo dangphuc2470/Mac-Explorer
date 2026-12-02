@@ -394,6 +394,21 @@ final class ExplorerTabBar: SurfaceView {
     }
   }
 }
+
+final class ExplorerTabScrollView: NSScrollView {
+  override func scrollWheel(with event: NSEvent) {
+    guard let documentView else { super.scrollWheel(with: event); return }
+    let maxX = max(0, documentView.frame.width - contentView.bounds.width)
+    guard maxX > 0 else { super.scrollWheel(with: event); return }
+    let delta = abs(event.scrollingDeltaX) > 0.01 ? event.scrollingDeltaX : event.scrollingDeltaY
+    guard abs(delta) > 0.01 else { super.scrollWheel(with: event); return }
+    let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 24
+    var origin = contentView.bounds.origin
+    origin.x = min(maxX, max(0, origin.x - delta * scale))
+    contentView.scroll(to: origin)
+    reflectScrolledClipView(contentView)
+  }
+}
 final class ExplorerLoadingView: SurfaceView {}
 
 final class ExplorerEmptyStateView: NSView {

@@ -159,7 +159,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   let spinner = NSProgressIndicator()
   let loadingView = ExplorerLoadingView()
   let tabsBar = ExplorerTabBar(), navigationBar = SurfaceView(), commandBar = SurfaceView(), footer = SurfaceView(), sidebar = SidebarContainerView(), pane = SurfaceView()
-  let tabsDocument = SurfaceView(), tabsScroll = NSScrollView(), sidebarScroll = ExplorerSidebarScrollView(), sidebarDocument = SurfaceView()
+  let tabsDocument = SurfaceView(), tabsScroll = ExplorerTabScrollView(), sidebarScroll = ExplorerSidebarScrollView(), sidebarDocument = SurfaceView()
   let errorBar = SurfaceView(), errorLabel = label("", size: 12)
   let errorClose = ExplorerButton(icon: "close"), exitSearch = ExplorerButton(title: NL("退出搜索"))
   let privacySettings = ExplorerButton(title: NL("前往设置"))
@@ -221,7 +221,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     sidebar.rightBorder = true; pane.leftBorder = true; footer.topBorder = true
     status.font = ExplorerTypography.font(ofSize: 12)
     for scroll in [tabsScroll, sidebarScroll] { scroll.automaticallyAdjustsContentInsets = false }
-    tabsScroll.drawsBackground = false; tabsScroll.hasHorizontalScroller = false; tabsScroll.documentView = tabsDocument
+    tabsScroll.drawsBackground = false; tabsScroll.hasHorizontalScroller = false; tabsScroll.horizontalScrollElasticity = .automatic; tabsScroll.documentView = tabsDocument
     tabsBar.addSubview(tabsScroll); tabsBar.addSubview(addTabButton)
     addTabButton.onPress = { [weak self] in self?.newTab() }; addTabButton.toolTip = NL("新建选项卡 ⌘T")
     for item in [backButton, forwardButton, upButton, refreshButton] { navigationBar.addSubview(item) }
@@ -500,6 +500,11 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     let tabsWidth = min(tabDocumentWidth, max(0, width - 210))
     tabsScroll.frame = NSRect(x: 94, y: tabTopInset, width: tabsWidth, height: tabSize.height)
     tabsDocument.frame.size = NSSize(width: tabDocumentWidth, height: tabSize.height)
+    let maxTabScrollX = max(0, tabDocumentWidth - tabsWidth)
+    if tabsScroll.contentView.bounds.origin.x > maxTabScrollX {
+      tabsScroll.contentView.scroll(to: NSPoint(x: maxTabScrollX, y: 0))
+      tabsScroll.reflectScrolledClipView(tabsScroll.contentView)
+    }
     let addTabHeight: CGFloat = 24
     addTabButton.frame = NSRect(x: tabsScroll.frame.maxX + 8, y: tabsScroll.frame.midY - addTabHeight / 2, width: 32, height: addTabHeight)
     let navGap: CGFloat = width <= 900 ? 8 : 14, left: CGFloat = width <= 900 ? 10 : 14
@@ -1544,6 +1549,11 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     rememberLocationState(); activeTab = index
     prepareLocationState(tabs[activeTab].locationStates[tabs[activeTab].index] ?? BrowserLocationState())
     search.stringValue = ""; searchActive = false; restoreView(directory, touch: true); reload()
+    view.layoutSubtreeIfNeeded()
+    if tabsDocument.subviews.indices.contains(activeTab) {
+      let tabView = tabsDocument.subviews[activeTab]
+      tabView.scrollToVisible(tabView.bounds)
+    }
   }
   @objc func back() { travelHistory(-1) }
   @objc func forward() { travelHistory(1) }
