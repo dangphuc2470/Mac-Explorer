@@ -143,11 +143,29 @@ final class ExplorerButton: NSButton {
     let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
     addTrackingArea(area)
     hoverArea = area
+    let inside = explorerPointerIsInside(self)
+    if hovered != inside { hovered = inside; needsDisplay = true }
   }
 
-  override func rightMouseDown(with event: NSEvent) { if let onContextMenu { onContextMenu(event) } else { super.rightMouseDown(with: event) } }
-  override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
-  override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    let inside = explorerPointerIsInside(self)
+    if hovered != inside { hovered = inside; needsDisplay = true }
+  }
+
+  override func rightMouseDown(with event: NSEvent) {
+    if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+    if let window, window.isVisible, !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
+    if let onContextMenu { onContextMenu(event) } else { super.rightMouseDown(with: event) }
+  }
+  override func mouseEntered(with event: NSEvent) {
+    let inside = explorerPointerIsInside(self)
+    if hovered != inside { hovered = inside; needsDisplay = true }
+  }
+  override func mouseExited(with event: NSEvent) {
+    let inside = explorerPointerIsInside(self)
+    if hovered != inside { hovered = inside; needsDisplay = true }
+  }
   override func highlight(_ flag: Bool) { super.highlight(flag); needsDisplay = true }
   override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
   override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
@@ -265,10 +283,24 @@ final class ExplorerTabView: NSView {
     let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
     addTrackingArea(area)
     hoverArea = area
+    let inside = explorerPointerIsInside(self)
+    if hovered != inside { hovered = inside; needsDisplay = true }
   }
 
-  override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
-  override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    let inside = explorerPointerIsInside(self)
+    if hovered != inside { hovered = inside; needsDisplay = true }
+  }
+
+  override func mouseEntered(with event: NSEvent) {
+    let inside = explorerPointerIsInside(self)
+    if hovered != inside { hovered = inside; needsDisplay = true }
+  }
+  override func mouseExited(with event: NSEvent) {
+    let inside = explorerPointerIsInside(self)
+    if hovered != inside { hovered = inside; needsDisplay = true }
+  }
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
   override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
     let operation = onDragValidate?(sender) ?? []
@@ -356,6 +388,31 @@ final class ExplorerTabView: NSView {
 
 final class ExplorerSidebarRow: NSView, NSDraggingSource {
   static let placeType = NSPasteboard.PasteboardType("local.macexplorer.quick-access")
+  private static weak var currentHoveredRow: ExplorerSidebarRow?
+
+  static func clearCurrentHover() {
+    if let current = currentHoveredRow {
+      current.setHovered(false)
+      currentHoveredRow = nil
+    }
+  }
+
+  func setHovered(_ value: Bool) {
+    if value {
+      if let previous = Self.currentHoveredRow, previous !== self {
+        previous.setHovered(false)
+      }
+      Self.currentHoveredRow = self
+    } else if Self.currentHoveredRow === self {
+      Self.currentHoveredRow = nil
+    }
+    if hovered != value {
+      hovered = value
+      updateDisclosure()
+      needsDisplay = true
+    }
+  }
+
   var placePath: String?
   var onContext: ((NSEvent) -> Void)?
   var onOpenTab: (() -> Void)?
@@ -439,10 +496,16 @@ final class ExplorerSidebarRow: NSView, NSDraggingSource {
     let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
     addTrackingArea(area)
     hoverArea = area
+    setHovered(explorerPointerIsInside(self))
   }
 
-  override func mouseEntered(with event: NSEvent) { hovered = true; updateDisclosure() }
-  override func mouseExited(with event: NSEvent) { hovered = false; updateDisclosure() }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    setHovered(explorerPointerIsInside(self))
+  }
+
+  override func mouseEntered(with event: NSEvent) { setHovered(explorerPointerIsInside(self)) }
+  override func mouseExited(with event: NSEvent) { setHovered(explorerPointerIsInside(self)) }
   override func mouseDown(with event: NSEvent) { mousePressed = true; downEvent = event; window?.makeFirstResponder(self) }
   override func mouseDragged(with event: NSEvent) {
     guard let path = placePath, let downEvent,
@@ -462,7 +525,11 @@ final class ExplorerSidebarRow: NSView, NSDraggingSource {
     if shouldOpen { onOpen() }
   }
   override func otherMouseUp(with event: NSEvent) { if event.buttonNumber == 2 { onOpenTab?() } else { super.otherMouseUp(with: event) } }
-  override func menu(for event: NSEvent) -> NSMenu? { onContext?(event); return nil }
+  override func menu(for event: NSEvent) -> NSMenu? {
+    if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+    if let window, window.isVisible, !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
+    onContext?(event); return nil
+  }
   func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { context == .withinApplication ? .move : [] }
   func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) { onDragExit?() }
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }

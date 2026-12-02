@@ -84,7 +84,11 @@ final class ExplorerAddressBar: NSView, NSTextFieldDelegate {
     showSuggestions(recentPaths, history: true)
   }
   override func mouseDown(with event: NSEvent) { beginEditing() }
-  override func rightMouseDown(with event: NSEvent) { if !editing, url.isFileURL { addressMenu(url, event: event) } else { super.rightMouseDown(with: event) } }
+  override func rightMouseDown(with event: NSEvent) {
+    if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+    if let window, window.isVisible, !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
+    if !editing, url.isFileURL { addressMenu(url, event: event) } else { super.rightMouseDown(with: event) }
+  }
   func controlTextDidEndEditing(_ obj: Notification) { finishEditing() }
   func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
     if commandSelector == #selector(NSResponder.cancelOperation(_:)) { finishEditing(); window?.makeFirstResponder(superview); return true }

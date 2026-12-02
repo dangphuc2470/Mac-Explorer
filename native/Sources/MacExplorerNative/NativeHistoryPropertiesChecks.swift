@@ -13,7 +13,15 @@ enum NativeHistoryPropertiesChecks {
     browser.filePasteboard = NSPasteboard(name: .init(suite))
     let key = NSApp.keyWindow, window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1100, height: 740), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false; window.contentViewController = browser; window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
-    defer { ExplorerDialogs.close(in: window); browser.stopObserving(); window.close(); key?.makeKeyAndOrderFront(nil); browser.filePasteboard.releaseGlobally(); defaults.removePersistentDomain(forName: suite); try? fm.removeItem(at: root) }
+    defer {
+#if EXPLORER_DELETION_TESTS
+      NativeOpenWith.customDefaultApplicationProvider = nil
+      NativeOpenWith.customSetDefaultHandler = nil
+      browser.customChooseApplication = nil
+      browser.customOpenApplication = nil
+#endif
+      ExplorerDialogs.close(in: window); browser.stopObserving(); window.close(); key?.makeKeyAndOrderFront(nil); browser.filePasteboard.releaseGlobally(); defaults.removePersistentDomain(forName: suite); try? fm.removeItem(at: root)
+    }
     var checks: [String] = []
     func check(_ value: @autoclosure () throws -> Bool, _ title: String) throws { guard try value() else { throw NativeSmoke.Failure(description: title) }; checks.append(title); print("PASS history/properties: " + title) }
     func until(_ predicate: () -> Bool) async throws {
@@ -89,10 +97,70 @@ enum NativeHistoryPropertiesChecks {
     try check(try String(contentsOf: saved) == "replacement" && !fm.fileExists(atPath: collision.path) && enabled("redo"), "Redo refuses a replaced history object and preserves its replacement")
     // General editing and extended property pages use an independent fixture.
     let property = target.appendingPathComponent("properties.txt"); try Data("property payload".utf8).write(to: property)
+    browser.reload(); try await idle()
+    let txtBox = BrowserController.alwaysUseCheckbox(for: [property])
+    try check(txtBox?.title == NL("始终使用此应用打开 .{0} 文件", "txt") && txtBox?.state == .off, "Open With checkbox names single file extension")
+    let mdFile = root.appendingPathComponent("notes.md"); try Data("markdown".utf8).write(to: mdFile)
+    try check(BrowserController.alwaysUseCheckbox(for: [property, mdFile])?.title == NL("始终使用此应用打开此类文件"), "Open With checkbox names multiple file extensions")
+    let noExt = root.appendingPathComponent("no_ext"); try Data("raw".utf8).write(to: noExt)
+    try check(BrowserController.alwaysUseCheckbox(for: [noExt])?.title == NL("始终使用此应用打开此文件"), "Open With checkbox handles extensionless files")
+    try check(BrowserController.alwaysUseCheckbox(for: [target]) == nil, "Open With checkbox is omitted for folder targets")
+#if EXPLORER_DELETION_TESTS
+    var chosenAppForDefault: URL?
+    var openedUrls: [URL] = []
+    var openedApp: URL?
+    let fakeAppA = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
+    let fakeAppB = URL(fileURLWithPath: "/System/Applications/Preview.app")
+    NativeOpenWith.customSetDefaultHandler = { app, _ in chosenAppForDefault = app }
+    browser.customOpenApplication = { urls, app in openedUrls = urls; openedApp = app }
+    browser.customChooseApplication = { _, _, completion in completion(fakeAppA, true) }
+    browser.chooseApplication([property])
+    try await until { openedApp == fakeAppA }
+    try check(chosenAppForDefault == fakeAppA && openedUrls == [property], "Choose another app with always=true sets default application and opens file")
+
+    chosenAppForDefault = nil; openedUrls = []; openedApp = nil
+    browser.customChooseApplication = { _, _, completion in completion(fakeAppB, false) }
+    browser.chooseApplication([property])
+    try await until { openedApp == fakeAppB }
+    try check(chosenAppForDefault == nil && openedUrls == [property], "Choose another app with always=false opens file without changing default application")
+
+    chosenAppForDefault = nil; openedUrls = []; openedApp = nil
+    NativeOpenWith.customSetDefaultHandler = { _, _ in throw NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError) }
+    browser.customChooseApplication = { _, _, completion in completion(fakeAppA, true) }
+    browser.chooseApplication([property])
+    try await until { openedApp == fakeAppA }
+    try check(openedUrls == [property] && browser.lastError == nil, "User-cancelled default app prompt still opens file without surfacing error")
+
+    NativeOpenWith.customDefaultApplicationProvider = { _ in
+      NativeOpenWithApplication(url: fakeAppA, name: NativeOpenWith.displayName(for: fakeAppA), isDefault: true)
+    }
+#endif
     browser.reload(); try await idle(); browser.selectedPaths = [property.path]; browser.executeAction("properties")
     try await until { ExplorerDialogs.isPresenting(in: window) && views().contains { ($0 as? EDButton)?.title == NL("保存") && ($0 as? EDButton)?.isEnabled == true } }
     guard let field = views().first(where: { $0.identifier?.rawValue == "property-name" }) as? NSTextField else { throw NativeSmoke.Failure(description: "Missing editable property name") }
     try check(field.isEditable, "Single-selection General page allows name editing")
+    try check(views().contains { ($0 as? NSTextField)?.stringValue == NL("打开方式") }, "Single-selection General page displays Opens With row")
+    let opensWithName = views().first { $0.identifier?.rawValue == "property-opens-with-name" } as? NSTextField
+    let changeBtn = views().first { ($0 as? EDButton)?.title == NL("更改…") } as? EDButton
+    try check(changeBtn != nil && changeBtn?.isEnabled == true, "Single-selection General page provides Change button for default application")
+#if EXPLORER_DELETION_TESTS
+    try check(opensWithName?.stringValue == NativeOpenWith.displayName(for: fakeAppA), "General page shows current default application name")
+    var cancelCalled = false
+    NativeOpenWith.customSetDefaultHandler = { _, _ in
+      cancelCalled = true
+      throw NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+    }
+    browser.customChooseApplication = { _, _, completion in completion(fakeAppB, true) }
+    changeBtn?.onPress?()
+    try await until { cancelCalled && changeBtn?.isEnabled == true }
+    try check(opensWithName?.stringValue == NativeOpenWith.displayName(for: fakeAppA) && browser.lastError == nil, "Cancelling default application prompt in Properties preserves original default app")
+
+    var changedToApp: URL?
+    NativeOpenWith.customSetDefaultHandler = { app, _ in changedToApp = app }
+    changeBtn?.onPress?()
+    try await until { opensWithName?.stringValue == NativeOpenWith.displayName(for: fakeAppB) && changeBtn?.isEnabled == true }
+    try check(changedToApp == fakeAppB, "Changing default application in Properties updates row immediately")
+#endif
     field.stringValue = "renamed.txt"
     try button(NL("详细信息")).onPress?()
     try check(views().contains { ($0 as? NSTextField)?.stringValue == property.path }, "Details page displays the complete filesystem path")
@@ -102,6 +170,10 @@ enum NativeHistoryPropertiesChecks {
     try capture("native-properties-permissions.png")
     try button(NL("常规")).onPress?()
     try check(field.stringValue == "renamed.txt", "Switching property pages preserves an unsaved name")
+#if EXPLORER_DELETION_TESTS
+    let reloadedOpensWithName = views().first { $0.identifier?.rawValue == "property-opens-with-name" } as? NSTextField
+    try check(reloadedOpensWithName?.stringValue == NativeOpenWith.displayName(for: fakeAppB), "Switching property tabs preserves updated default application")
+#endif
     try capture("native-properties-general.png")
     try button(NL("取消")).onPress?()
     try check(fm.fileExists(atPath: property.path) && !fm.fileExists(atPath: target.appendingPathComponent("renamed.txt").path), "Cancelling property edits leaves the fixture unchanged")
@@ -116,6 +188,14 @@ enum NativeHistoryPropertiesChecks {
     browser.selectedPaths = [renamed.path, target.appendingPathComponent("new.txt").path]; browser.executeAction("properties")
     try await until { ExplorerDialogs.isPresenting(in: window) }
     try check(views().compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "property-name" }?.isEditable == false, "Multiple selections do not offer an ambiguous batch property rename")
+    try check(!views().contains { ($0 as? EDButton)?.title == NL("更改…") }, "Multiple selections omit Change default application button")
+    try check(!views().contains { ($0 as? NSTextField)?.stringValue == NL("打开方式") }, "Multiple selections omit Opens With row")
+    ExplorerDialogs.close(in: window)
+    let subfolder = target.appendingPathComponent("subfolder"); try fm.createDirectory(at: subfolder, withIntermediateDirectories: true)
+    browser.reload(); try await idle(); browser.selectedPaths = [subfolder.path]; browser.executeAction("properties")
+    try await until { ExplorerDialogs.isPresenting(in: window) }
+    try check(!views().contains { ($0 as? EDButton)?.title == NL("更改…") }, "Folder properties omit Change default application button")
+    try check(!views().contains { ($0 as? NSTextField)?.stringValue == NL("打开方式") }, "Folder properties omit Opens With row")
     ExplorerDialogs.close(in: window)
     return checks
   }

@@ -41,15 +41,7 @@ class SurfaceView: NSView {
 final class ExplorerTabBar: SurfaceView {
   override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
 }
-final class ExplorerLoadingView: SurfaceView {
-  override func draw(_ dirtyRect: NSRect) {
-    super.draw(dirtyRect)
-    ExplorerPalette.active.withAlphaComponent(0.55).setFill()
-    for (index, fraction) in [0.50, 0.37, 0.61, 0.43, 0.55].enumerated() {
-      NSBezierPath(roundedRect: NSRect(x: 32, y: 48 + CGFloat(index) * 32, width: max(0, bounds.width - 64) * fraction, height: 15), xRadius: 3, yRadius: 3).fill()
-    }
-  }
-}
+final class ExplorerLoadingView: SurfaceView {}
 
 final class ExplorerEmptyStateView: NSView {
   override var isFlipped: Bool { true }
@@ -60,6 +52,30 @@ final class ExplorerRootView: SurfaceView {
   var onLayout: (() -> Void)?
   override func layout() { super.layout(); onLayout?() }
   override var mouseDownCanMoveWindow: Bool { false }
+}
+
+final class SidebarContainerView: SurfaceView {
+  var onMouseMoved: (() -> Void)?
+  var onMouseExited: (() -> Void)?
+  private var trackingArea: NSTrackingArea?
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let trackingArea { removeTrackingArea(trackingArea) }
+    let area = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow], owner: self)
+    addTrackingArea(area)
+    trackingArea = area
+  }
+
+  override func mouseMoved(with event: NSEvent) {
+    super.mouseMoved(with: event)
+    onMouseMoved?()
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    super.mouseExited(with: event)
+    onMouseExited?()
+  }
 }
 
 class ExplorerTextField: NSTextField {
@@ -75,7 +91,7 @@ func label(_ text: String, size: CGFloat = 13, color: NSColor = ExplorerPalette.
   field.font = ExplorerTypography.font(ofSize: size == 12 ? 13 : size); field.textColor = color; field.lineBreakMode = .byTruncatingTail
   return field
 }
-private func explorerPointerIsInside(_ view: NSView) -> Bool {
+func explorerPointerIsInside(_ view: NSView) -> Bool {
   guard let window = view.window, window.isKeyWindow, !view.isHiddenOrHasHiddenAncestor else { return false }
   let point = view.convert(window.mouseLocationOutsideOfEventStream, from: nil)
   return view.bounds.contains(point) && view.visibleRect.contains(point)
@@ -232,17 +248,31 @@ final class ExplorerHeaderCell: NSTableHeaderCell {
   override func drawSortIndicator(withFrame cellFrame: NSRect, in controlView: NSView, ascending: Bool, priority: Int) {}
 }
 final class FileRowView: NSTableRowView {
+  private static weak var currentHoveredRow: FileRowView?
+
+  static func clearCurrentHover() {
+    if let current = currentHoveredRow {
+      current.hovered = false
+      currentHoveredRow = nil
+    }
+  }
+
+  override func prepareForReuse() {
+    super.prepareForReuse()
+    hovered = false
+  }
+
   override var isSelected: Bool { didSet { for column in 0..<numberOfColumns { (view(atColumn: column) as? NameCell)?.checkbox.state = isSelected ? .on : .off } } }
   var hovered = false {
     didSet {
       guard hovered != oldValue else { return }
-      if hovered, let table = superview as? FileTableView {
-        let visible = table.rows(in: table.visibleRect)
-        for r in visible.location..<NSMaxRange(visible) {
-          if let rowView = table.rowView(atRow: r, makeIfNecessary: false) as? FileRowView, rowView !== self, rowView.hovered {
-            rowView.hovered = false
-          }
+      if hovered {
+        if let prev = Self.currentHoveredRow, prev !== self {
+          prev.hovered = false
         }
+        Self.currentHoveredRow = self
+      } else if Self.currentHoveredRow === self {
+        Self.currentHoveredRow = nil
       }
       for column in 0..<numberOfColumns { (view(atColumn: column) as? NameCell)?.checkbox.hovered = hovered }
       needsDisplay = true
@@ -280,6 +310,7 @@ final class FileTableView: NSTableView {
   func setSelectionCursor(_ index: Int?) { selectionCursor = index; selectionAnchor = index }
   func cancelMarqueeSelection() { marquee?.end(cancelled: false); marquee = nil }
   func clearAllHover() {
+    FileRowView.clearCurrentHover()
     let visible = rows(in: visibleRect)
     for r in visible.location..<NSMaxRange(visible) {
       if let rowView = rowView(atRow: r, makeIfNecessary: false) as? FileRowView, rowView.hovered {
@@ -306,6 +337,7 @@ final class FileTableView: NSTableView {
   }
   override func mouseMoved(with event: NSEvent) {
     super.mouseMoved(with: event)
+    ExplorerSidebarRow.clearCurrentHover()
     guard marquee == nil else { return }
     updateHoverForCurrentPointer()
   }
@@ -346,6 +378,8 @@ final class FileTableView: NSTableView {
     }
   }
   override func menu(for event: NSEvent) -> NSMenu? {
+    if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+    if let window, window.isVisible, !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
     let clicked = row(at: convert(event.locationInWindow, from: nil))
     if clicked >= 0 && !selectedRowIndexes.contains(clicked) { selectRowIndexes(IndexSet(integer: clicked), byExtendingSelection: false) }
     if clicked < 0 { deselectAll(nil) }
@@ -389,6 +423,7 @@ final class FileCollectionView: NSCollectionView {
   func clearExpandedNames() { subviews.compactMap { $0 as? NativeExpandedNameView }.forEach { $0.removeFromSuperview() } }
   func cancelMarqueeSelection() { marquee?.end(cancelled: false); marquee = nil }
   func clearAllHover() {
+    ItemSurface.clearCurrentHover()
     for item in visibleItems() {
       if let surface = item.view as? ItemSurface, surface.hovered { surface.hovered = false }
     }
@@ -410,6 +445,7 @@ final class FileCollectionView: NSCollectionView {
   }
   override func mouseMoved(with event: NSEvent) {
     super.mouseMoved(with: event)
+    ExplorerSidebarRow.clearCurrentHover()
     guard !isMarqueeSelecting else { return }
     updateHoverForCurrentPointer()
   }
@@ -469,6 +505,8 @@ final class FileCollectionView: NSCollectionView {
     return nearestRow.min(by: { abs($0.frame.midX - currentFrame.midX) < abs($1.frame.midX - currentFrame.midX) })?.index ?? previous
   }
   override func menu(for event: NSEvent) -> NSMenu? {
+    if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+    if let window, window.isVisible, !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
     let hit = indexPathForItem(at: convert(event.locationInWindow, from: nil))
     if hit == nil || hit.map({ !isFileRow($0.item) }) == true {
       let previous = selectionIndexPaths; selectionIndexPaths = []; delegate?.collectionView?(self, didDeselectItemsAt: previous)
@@ -636,16 +674,26 @@ final class ExplorerCollectionLayout: NSCollectionViewLayout {
   }
 }
 final class ItemSurface: SurfaceView {
+  private static weak var currentHoveredItem: ItemSurface?
+
+  static func clearCurrentHover() {
+    if let current = currentHoveredItem {
+      current.hovered = false
+      currentHoveredItem = nil
+    }
+  }
+
   var selected = false { didSet { if !selected { clearExpandedName() }; needsDisplay = true; needsLayout = true } }
   var hovered = false {
     didSet {
       guard hovered != oldValue else { return }
-      if hovered, let collection = enclosingCollectionView {
-        for item in collection.visibleItems() {
-          if let surface = item.view as? ItemSurface, surface !== self, surface.hovered {
-            surface.hovered = false
-          }
+      if hovered {
+        if let prev = Self.currentHoveredItem, prev !== self {
+          prev.hovered = false
         }
+        Self.currentHoveredItem = self
+      } else if Self.currentHoveredItem === self {
+        Self.currentHoveredItem = nil
       }
       subviews.compactMap { $0 as? ExplorerCheckbox }.forEach { $0.hovered = hovered }
       needsDisplay = true
@@ -740,5 +788,5 @@ final class IconItem: NSCollectionViewItem {
     view.toolTip = entry.url.path; icon.show(entry, pixels: size > 64 ? 256 : size > 32 ? 128 : 64); surface.selected = isSelected; view.needsLayout = true
     view.setAccessibilityLabel(entry.name)
   }
-  override func prepareForReuse() { super.prepareForReuse(); surface.selected = false; surface.hovered = false; surface.clearExpandedName(); icon.clear(); checkbox.changed = nil; nameLabel.delegate = nil; nameLabel.abortEditing(); nameLabel.isEditable = false; nameLabel.isSelectable = false; nameLabel.isBordered = false; nameLabel.drawsBackground = false }
+  override func prepareForReuse() { super.prepareForReuse(); surface.selected = false; surface.hovered = false; checkbox.hovered = false; surface.clearExpandedName(); icon.clear(); checkbox.changed = nil; nameLabel.delegate = nil; nameLabel.abortEditing(); nameLabel.isEditable = false; nameLabel.isSelectable = false; nameLabel.isBordered = false; nameLabel.drawsBackground = false }
 }

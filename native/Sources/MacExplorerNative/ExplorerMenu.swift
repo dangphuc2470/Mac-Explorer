@@ -27,6 +27,10 @@ final class ExplorerMenu: NSObject {
   private var rows: [MenuRow] = []
   private var selected = -1
   private var loadingChildren: Task<Void, Never>?
+  private var pendingHighlight: Task<Void, Never>?
+  private var pendingDismiss: Task<Void, Never>?
+  private var pendingIndex: Int?
+  private var hoveredRow: Int?
   private weak var parent: ExplorerMenu?
   private weak var owner: NSWindow?
 
@@ -37,6 +41,8 @@ final class ExplorerMenu: NSObject {
   }
   static func show(_ items: [ExplorerMenuItem], at point: NSPoint, owner: NSWindow, quickActions: [ExplorerMenuItem] = []) {
     dismiss()
+    if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+    if owner.isVisible && !owner.isKeyWindow { owner.makeKeyAndOrderFront(nil) }
     let menu = ExplorerMenu(items: items, at: point, owner: owner, quickActions: quickActions)
     current = menu
     menu.panel.makeKeyAndOrderFront(nil)
@@ -70,13 +76,15 @@ final class ExplorerMenu: NSObject {
     let viewport = owner.contentView.map { owner.convertToScreen($0.convert($0.bounds, to: nil)) } ?? owner.frame
     let region = viewport.intersection(screen)
     let height = min(fullHeight, max(50, region.height - 8))
-    let proposedX = parent != nil && point.x + width > region.maxX ? parent!.panel.frame.minX - width - 5 : point.x
+    let proposedX = parent != nil && point.x + width > region.maxX ? parent!.panel.frame.minX - width + 8 : point.x
     let origin = NSPoint(x: max(region.minX + 4, min(proposedX, region.maxX - width - 4)), y: max(region.minY + 4, min(point.y - height, region.maxY - height - 4)))
     panel = MenuPanel(contentRect: NSRect(origin: origin, size: NSSize(width: width, height: height)), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     super.init()
     panel.backgroundColor = .clear; panel.isOpaque = false; panel.hasShadow = false
     panel.level = .popUpMenu; panel.isReleasedWhenClosed = false
     let background = MenuSurface(frame: NSRect(x: 0, y: 0, width: width, height: height))
+    background.onMouseEntered = { [weak self] in self?.cancelSubmenuSwitchChain() }
+    background.onMouseExited = { [weak self] in self?.scheduleOutsideDismissChain() }
     panel.contentView = background
     let scroll = NSScrollView(frame: background.bounds.insetBy(dx: 1, dy: 5))
     scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false; scroll.automaticallyAdjustsContentInsets = false
@@ -97,7 +105,8 @@ final class ExplorerMenu: NSObject {
       }
       let row = MenuRow(item: item, frame: NSRect(x: 5, y: y, width: width - 10, height: rowHeight))
       let index = rows.count
-      row.hover = { [weak self] in self?.highlight(index) }
+      row.hover = { [weak self] in self?.hover(index) }
+      row.unhover = { [weak self] in self?.unhover(index) }
       row.perform = { [weak self] in self?.activate(index) }
       surface.addSubview(row); rows.append(row); y += rowHeight
     }
@@ -105,10 +114,84 @@ final class ExplorerMenu: NSObject {
   }
   private func contains(_ window: NSWindow?) -> Bool { window === panel || child?.contains(window) == true }
   private func close() {
+    cancelLocalPendingHighlight(); hoveredRow = nil
     loadingChildren?.cancel(); loadingChildren = nil
     child?.close(); child = nil
     if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
     owner?.removeChildWindow(panel); panel.orderOut(nil)
+  }
+  private func cancelLocalPendingHighlight() {
+    pendingHighlight?.cancel(); pendingHighlight = nil; pendingIndex = nil
+    pendingDismiss?.cancel(); pendingDismiss = nil
+  }
+  private func cancelSubmenuSwitchChain() {
+    cancelLocalPendingHighlight()
+    parent?.cancelSubmenuSwitchChain()
+  }
+  private func scheduleOutsideDismissChain() {
+    scheduleOutsideDismiss()
+    parent?.scheduleOutsideDismissChain()
+  }
+  private func scheduleOutsideDismiss() {
+    guard child != nil else { return }
+    pendingDismiss?.cancel()
+    pendingDismiss = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 200_000_000)
+      guard let self, !Task.isCancelled, self.panel.isVisible else { return }
+      let mouse = NSEvent.mouseLocation
+      if self.child?.containsScreenPoint(mouse) == true { return }
+      if self.panel.frame.contains(mouse), self.hoveredRow != nil { return }
+      self.child?.close(); self.child = nil
+      if !self.panel.frame.contains(mouse) {
+        self.selected = -1
+        self.updateRowHighlights()
+      }
+    }
+  }
+  private func containsScreenPoint(_ point: NSPoint) -> Bool {
+    (panel.isVisible && panel.frame.contains(point)) || child?.containsScreenPoint(point) == true
+  }
+  private func updateRowHighlights() {
+    for (i, row) in rows.enumerated() {
+      row.highlighted = i == hoveredRow
+    }
+  }
+  private func hover(_ index: Int) {
+    guard rows.indices.contains(index), rows[index].item.enabled else { return }
+    hoveredRow = index
+    pendingDismiss?.cancel(); pendingDismiss = nil
+    updateRowHighlights()
+    if child == nil {
+      cancelLocalPendingHighlight()
+      highlight(index)
+      return
+    }
+    if selected == index {
+      cancelLocalPendingHighlight()
+      return
+    }
+    if pendingIndex == index, pendingHighlight != nil { return }
+    cancelLocalPendingHighlight()
+    pendingIndex = index
+    pendingHighlight = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 200_000_000)
+      guard let self, !Task.isCancelled, self.panel.isVisible else { return }
+      if self.child?.containsScreenPoint(NSEvent.mouseLocation) == true {
+        self.cancelLocalPendingHighlight()
+        return
+      }
+      if self.hoveredRow == index {
+        self.cancelLocalPendingHighlight()
+        self.highlight(index)
+      }
+    }
+  }
+  private func unhover(_ index: Int) {
+    if hoveredRow == index {
+      hoveredRow = nil
+      updateRowHighlights()
+    }
+    if pendingIndex == index { cancelLocalPendingHighlight() }
   }
   private func highlight(_ index: Int) {
     guard rows.indices.contains(index), rows[index].item.enabled else { return }
@@ -116,27 +199,29 @@ final class ExplorerMenu: NSObject {
     loadingChildren?.cancel(); loadingChildren = nil
     selected = index
     rows[index].scrollToVisible(rows[index].bounds)
-    for (i, row) in rows.enumerated() { row.highlighted = i == index }
     child?.close(); child = nil
     let item = rows[index].item
     if !item.children.isEmpty || item.loadChildren != nil, let owner {
       let rect = panel.convertToScreen(rows[index].convert(rows[index].bounds, to: nil))
-      child = ExplorerMenu(items: item.children, at: NSPoint(x: rect.maxX + 5, y: rect.maxY + 5), owner: owner, parent: self)
-      child?.panel.orderFront(nil)
+      let anchor = NSPoint(x: panel.frame.maxX - 8, y: rect.maxY + 6)
+      child = ExplorerMenu(items: item.children, at: anchor, owner: owner, parent: self)
+      child?.panel.order(.above, relativeTo: panel.windowNumber)
       if let load = item.loadChildren {
         loadingChildren = Task { @MainActor [weak self, weak owner] in
           let items = await load()
           guard let self, let owner, !Task.isCancelled, self.selected == index, self.panel.isVisible else { return }
           let focused = self.child?.panel.isKeyWindow == true
           self.child?.close()
-          self.child = ExplorerMenu(items: items, at: NSPoint(x: rect.maxX + 5, y: rect.maxY + 5), owner: owner, parent: self)
-          if focused { self.child?.panel.makeKeyAndOrderFront(nil); self.child?.highlight(0) } else { self.child?.panel.orderFront(nil) }
+          self.child = ExplorerMenu(items: items, at: anchor, owner: owner, parent: self)
+          if focused { self.child?.panel.makeKeyAndOrderFront(nil); self.child?.hoveredRow = 0; self.child?.highlight(0) } else { self.child?.panel.order(.above, relativeTo: self.panel.windowNumber) }
         }
       }
     }
+    updateRowHighlights()
   }
   private func activate(_ index: Int) {
     guard rows.indices.contains(index), rows[index].item.enabled else { return }
+    cancelLocalPendingHighlight()
     let item = rows[index].item
     if !item.children.isEmpty || item.loadChildren != nil { highlight(index); return }
     Self.dismiss(); item.action?()
@@ -146,13 +231,14 @@ final class ExplorerMenu: NSObject {
     switch event.keyCode {
     case 53: Self.dismiss()
     case 125, 126:
+      cancelLocalPendingHighlight()
       let delta = event.keyCode == 125 ? 1 : -1
       var index = selected
       for _ in rows.indices {
         index = (index + delta + rows.count) % rows.count
-        if rows[index].item.enabled { highlight(index); break }
+        if rows[index].item.enabled { hoveredRow = index; highlight(index); break }
       }
-    case 124: child?.panel.makeKeyAndOrderFront(nil); child?.highlight(0)
+    case 124: child?.panel.makeKeyAndOrderFront(nil); child?.hoveredRow = 0; child?.highlight(0)
     case 123:
       if let parent { parent.panel.makeKeyAndOrderFront(nil); close(); parent.child = nil } else { Self.dismiss() }
     case 36, 49: activate(selected)
@@ -163,7 +249,15 @@ final class ExplorerMenu: NSObject {
 }
 
 private final class MenuSurface: NSView {
+  var onMouseEntered: (() -> Void)?
+  var onMouseExited: (() -> Void)?
   override var isFlipped: Bool { true }
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas(); trackingAreas.forEach(removeTrackingArea)
+    addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+  }
+  override func mouseEntered(with event: NSEvent) { onMouseEntered?() }
+  override func mouseExited(with event: NSEvent) { onMouseExited?() }
   override func draw(_ dirtyRect: NSRect) {
     let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
     ExplorerPalette.toolbar.setFill(); path.fill()
@@ -194,6 +288,7 @@ private final class MenuQuickAction: NSButton {
 private final class MenuRow: NSView {
   let item: ExplorerMenuItem
   var hover: (() -> Void)?
+  var unhover: (() -> Void)?
   var perform: (() -> Void)?
   var highlighted = false { didSet { needsDisplay = true } }
   override var isFlipped: Bool { true }
@@ -205,6 +300,7 @@ private final class MenuRow: NSView {
   }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   override func mouseEntered(with event: NSEvent) { hover?() }
+  override func mouseExited(with event: NSEvent) { unhover?() }
   override func mouseUp(with event: NSEvent) { if item.enabled { perform?() } }
   override func draw(_ dirtyRect: NSRect) {
     if highlighted { ExplorerPalette.hover.setFill(); NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4).fill() }

@@ -358,6 +358,8 @@ final class DriveCard: SurfaceView {
   override func resignFirstResponder() -> Bool { selected = false; needsDisplay = true; return true }
   override func rightMouseDown(with event: NSEvent) {
     guard let window else { return }
+    if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+    if window.isVisible, !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
     var items = [ExplorerMenuItem(title: NL("打开"), action: { [weak self] in self?.open?() })]
     if volume.canEject { items.append(ExplorerMenuItem(title: NL("推出“{0}”", volume.name), icon: "eject", enabled: !isEjecting, action: { [weak self] in self?.eject?() })) }
     ExplorerMenu.show(items, at: window.convertPoint(toScreen: event.locationInWindow), owner: window)
@@ -434,6 +436,8 @@ private final class NetworkDeviceRow: SurfaceView {
   }
   override func rightMouseDown(with event: NSEvent) {
     guard let window, let onRemove else { super.rightMouseDown(with: event); return }
+    if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+    if window.isVisible, !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
     ExplorerMenu.show([ExplorerMenuItem(title: NL("移除收藏"), action: onRemove)], at: window.convertPoint(toScreen: event.locationInWindow), owner: window)
   }
   override func draw(_ dirtyRect: NSRect) {

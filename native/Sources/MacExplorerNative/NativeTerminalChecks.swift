@@ -57,6 +57,24 @@ enum NativeTerminalChecks {
       try bitmap.representation(using: .png, properties: [:])?.write(to: output.appendingPathComponent("terminal-settings-fixture.png"))
     }
     ExplorerDialogs.close(in: window)
+    let py = folder.appendingPathComponent("run.py")
+    try Data("print('ok')\n".utf8).write(to: py)
+    let sh = folder.appendingPathComponent("deploy 'test'.sh")
+    try Data("#!/bin/sh\necho ok\n".utf8).write(to: sh)
+    let tool = folder.appendingPathComponent("tool")
+    try Data("#!/bin/sh\necho tool\n".utf8).write(to: tool)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+    let execText = folder.appendingPathComponent("notes.txt")
+    try Data("just text\n".utf8).write(to: execText)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execText.path)
+    let appBundle = folder.appendingPathComponent("Sample.app")
+    try FileManager.default.createDirectory(at: appBundle, withIntermediateDirectories: false)
+    try check(NativeTerminal.isExecutableTarget(py) && NativeTerminal.isExecutableTarget(sh) && NativeTerminal.isExecutableTarget(tool), "Executable target detection recognizes scripts and extensionless POSIX executables")
+    try check(!NativeTerminal.isExecutableTarget(execText) && !NativeTerminal.isExecutableTarget(appBundle) && !NativeTerminal.isExecutableTarget(folder), "Executable target detection ignores non-script files with +x, app bundles, and folders")
+    try check(NativeTerminal.executionCommand(for: py) == "python3 'run.py'", "Python execution command invokes python3 with quoted filename")
+    try check(NativeTerminal.executionCommand(for: sh) == "chmod +x 'deploy '\\''test'\\''.sh' && ./'deploy '\\''test'\\''.sh'", "Non-executable script execution command adds +x and quotes safely")
+    try check(NativeTerminal.executionCommand(for: tool) == "./'tool'", "Already-executable binary runs directly without chmod")
+
     browser.defaults.set("unknown.app", forKey: key)
     browser.navigate(to: folder)
     let deadline = Date().addingTimeInterval(10)
@@ -65,6 +83,20 @@ enum NativeTerminalChecks {
     browser.selectedPaths = []
     browser.contextItems().first { $0.title == "在终端中打开" }?.action?()
     try check(browser.lastError == "所选终端未安装，请在设置中重新选择。", "Context menu uses the saved terminal selection and surfaces missing-app errors")
+    let pyID = browser.entries.first { $0.name == "run.py" }?.id ?? py.path
+    let shID = browser.entries.first { $0.name == "deploy 'test'.sh" }?.id ?? sh.path
+    let txtID = browser.entries.first { $0.name == "notes.txt" }?.id ?? execText.path
+    browser.selectedPaths = [txtID]
+    try check(!browser.contextItems().contains { $0.title == "在终端中运行" }, "Non-executable file does not show Run in Terminal")
+    browser.selectedPaths = [pyID, shID]
+    try check(!browser.contextItems().contains { $0.title == "在终端中运行" }, "Multi-selection does not show Run in Terminal")
+    browser.errorClose.onPress?()
+    try check(browser.lastError == nil, "Error bar can be dismissed")
+    browser.selectedPaths = [pyID]
+    let runItem = browser.contextItems().first { $0.title == "在终端中运行" }
+    try check(runItem != nil, "Single executable selection shows Run in Terminal in context menu")
+    runItem?.action?()
+    try check(browser.lastError == "所选终端未安装，请在设置中重新选择。", "Run in Terminal uses the saved terminal selection and surfaces errors")
     return checks
   }
 }

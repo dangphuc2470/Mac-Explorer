@@ -119,4 +119,29 @@ enum NativeTerminal {
       }
     }
   }
+
+  static func isExecutableTarget(_ url: URL) -> Bool {
+    guard url.isFileURL, url.pathExtension.lowercased() != "app" else { return false }
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { return false }
+    if (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isPackageKey]).isPackage) == true { return false }
+    let ext = url.pathExtension.lowercased()
+    let scriptExtensions: Set<String> = ["sh", "command", "bash", "zsh", "py", "tool"]
+    if scriptExtensions.contains(ext) { return true }
+    if FileManager.default.isExecutableFile(atPath: url.path) {
+      return ext.isEmpty || ["out", "run"].contains(ext)
+    }
+    return false
+  }
+
+  static func executionCommand(for fileURL: URL) -> String {
+    let name = fileURL.lastPathComponent
+    if fileURL.pathExtension.lowercased() == "py" {
+      return "python3 " + shellQuoted(name)
+    }
+    if FileManager.default.isExecutableFile(atPath: fileURL.path) {
+      return "./" + shellQuoted(name)
+    }
+    return "chmod +x " + shellQuoted(name) + " && ./" + shellQuoted(name)
+  }
 }

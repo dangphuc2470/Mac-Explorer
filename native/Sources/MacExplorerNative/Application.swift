@@ -84,8 +84,16 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     if smoke == nil && comparison == nil { window.setFrameAutosaveName("NativeExplorerWindow") }
     if smoke != nil || comparison != nil { window.setFrame(NSRect(x: 0, y: 0, width: 1180, height: 780), display: false) }
     window.center()
-    focusMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { event in
+    focusMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
       ExplorerFocus.keyboardVisible = event.type == .keyDown
+      if event.type == .rightMouseDown {
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+        let target = event.window ?? NSApp.windows.first(where: { $0.isVisible && !($0 is NSPanel) && $0.frame.contains(NSEvent.mouseLocation) })
+        if let target, target.isVisible, !target.isKeyWindow, !(target is NSPanel) {
+          target.makeKeyAndOrderFront(nil)
+          self?.activate(target)
+        }
+      }
       (NSApp.keyWindow?.firstResponder as? NSView)?.needsDisplay = true
       return event
     }

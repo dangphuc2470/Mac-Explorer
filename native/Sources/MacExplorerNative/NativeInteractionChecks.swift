@@ -79,6 +79,39 @@ enum NativeInteractionChecks {
       browser.viewMenu().flatMap(\.children).first { $0.title == title }!.action?()
       try await until { !browser.loading }
     }
+    do {
+      ExplorerMenu.present(browser.viewMenu(), below: browser.viewButton)
+      defer { ExplorerMenu.dismiss() }
+      guard let parentPanel = window.childWindows?.last, let parentBody = parentPanel.contentView,
+            let show = descendants(parentBody).first(where: { $0.accessibilityLabel() == "显示" }),
+            let other = descendants(parentBody).first(where: { $0.accessibilityLabel() == "详细信息" }) else { throw NativeSmoke.Failure(description: "Submenu delay test rows missing") }
+      let hover = NSEvent.mouseEvent(with: .mouseMoved, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: parentPanel.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+      show.mouseEntered(with: hover)
+      guard let submenu = window.childWindows?.last, submenu !== parentPanel else { throw NativeSmoke.Failure(description: "Submenu did not open synchronously when no child was open") }
+      other.mouseEntered(with: hover)
+      try check(submenu.isVisible, "Crossing another row does not close an open submenu immediately")
+      try await Task.sleep(nanoseconds: 120_000_000)
+      try check(submenu.isVisible, "Submenu stays open during brief diagonal traversal across another row")
+      other.mouseExited(with: hover)
+      try await Task.sleep(nanoseconds: 500_000_000)
+      try check(submenu.isVisible, "Exiting the crossed row cancels the pending submenu switch")
+      other.mouseEntered(with: hover)
+      submenu.contentView?.mouseEntered(with: hover)
+      try await Task.sleep(nanoseconds: 500_000_000)
+      try check(submenu.isVisible, "Entering the open submenu cancels pending parent switch")
+      other.mouseEntered(with: hover)
+      try await Task.sleep(nanoseconds: 550_000_000)
+      if !submenu.frame.contains(NSEvent.mouseLocation) {
+        try check(!submenu.isVisible, "Dwelling on another parent row closes the previous submenu after delay")
+      }
+      show.mouseEntered(with: hover)
+      guard let reopened = window.childWindows?.last, reopened !== parentPanel else { throw NativeSmoke.Failure(description: "Submenu did not reopen for outside-exit test") }
+      reopened.contentView?.mouseExited(with: hover)
+      try await Task.sleep(nanoseconds: 450_000_000)
+      if !reopened.frame.contains(NSEvent.mouseLocation) && !parentPanel.frame.contains(NSEvent.mouseLocation) {
+        try check(!reopened.isVisible, "Moving cursor completely outside the menu closes the open submenu")
+      }
+    }
     func place(_ path: String) throws -> ExplorerSidebarRow {
       guard let row = browser.sidebarDocument.subviews.compactMap({ $0 as? ExplorerSidebarRow }).first(where: { $0.placePath == path }) else { throw NativeSmoke.Failure(description: "Missing quick access row \(path)") }; return row
     }

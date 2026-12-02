@@ -126,8 +126,8 @@ enum ExplorerDialogs {
     }
   }
 
-  static func properties(in window: NSWindow, title: String, icon: NSImage?, values: [(String, String)], rename: ((String) -> Void)? = nil, load: (() async throws -> EDPropertyValues)? = nil) {
-    let body = EDPropertiesBody(title: title, icon: icon, values: values, editable: rename != nil)
+  static func properties(in window: NSWindow, title: String, icon: NSImage?, values: [(String, String)], defaultApp: (name: String, icon: NSImage)? = nil, changeDefaultApp: ((NSWindow, @escaping ((name: String, icon: NSImage)?) -> Void) -> Void)? = nil, rename: ((String) -> Void)? = nil, load: (() async throws -> EDPropertyValues)? = nil) {
+    let body = EDPropertiesBody(title: title, icon: icon, values: values, editable: rename != nil, defaultApp: defaultApp, changeDefaultApp: changeDefaultApp)
     let dialog = EDPresentation(parent: window, title: NL("{0} 属性", title), size: NSSize(width: 490, height: 600), body: body, compact: true, draggable: true)
     if rename != nil { dialog.surface.primary.title = NL("保存"); dialog.surface.primary.isEnabled = false }
     dialog.onSubmit = { [weak dialog, weak body] in
@@ -351,6 +351,7 @@ fileprivate final class EDPresentation {
     monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel]) { [weak self] event in
       guard let self, !self.isClosed else { return event }
       if event.window === self.parent { return nil }
+      if self.panel.attachedSheet != nil { return event }
       guard event.window === self.panel || (event.window == nil && self.panel.isKeyWindow) else { return event }
       guard event.type == .keyDown else { return event }
       if let recorder = self.panel.firstResponder as? EDShortcutRecorder {
@@ -949,16 +950,74 @@ private final class EDPropertyAttribute: EDView {
   required init?(coder: NSCoder) { fatalError() }
   override func layout() { super.layout(); label.frame = NSRect(x: 0, y: 4, width: 72, height: 20); toggle.frame = NSRect(x: 86, y: 0, width: max(0, bounds.width - 86), height: 26) }
 }
+private final class EDOpensWithRow: EDView {
+  private let key = edLabel(NL("打开方式"))
+  private let iconView = NSImageView()
+  private let nameLabel = edLabel("")
+  let changeButton = EDButton(title: NL("更改…"), style: .secondary)
+  private let keyWidth: CGFloat
+  var onChange: (() -> Void)?
+
+  init(name: String, icon: NSImage, keyWidth: CGFloat = 85) {
+    self.keyWidth = keyWidth
+    super.init(frame: .zero)
+    key.textColor = ExplorerPalette.secondary
+    nameLabel.stringValue = name
+    nameLabel.isSelectable = true
+    nameLabel.lineBreakMode = .byTruncatingTail
+    nameLabel.identifier = .init("property-opens-with-name")
+    iconView.image = icon
+    iconView.imageScaling = .scaleProportionallyUpOrDown
+    changeButton.identifier = .init("property-opens-with-change")
+    changeButton.setAccessibilityLabel(NL("更改打开方式"))
+    changeButton.onPress = { [weak self] in self?.onChange?() }
+    addSubview(key)
+    addSubview(iconView)
+    addSubview(nameLabel)
+    addSubview(changeButton)
+  }
+
+  required init?(coder: NSCoder) { fatalError() }
+
+  var preferredHeight: CGFloat { max(28, ExplorerTypography.rowHeight) }
+
+  func update(name: String, icon: NSImage) {
+    nameLabel.stringValue = name
+    iconView.image = icon
+    needsLayout = true
+    needsDisplay = true
+  }
+
+  override func layout() {
+    super.layout()
+    let labelHeight = max(20, ExplorerTypography.lineHeight)
+    let buttonHeight = max(28, ExplorerTypography.rowHeight - 2)
+    let buttonWidth = max(72, changeButton.intrinsicContentSize.width)
+    key.frame = NSRect(x: 0, y: (bounds.height - labelHeight) / 2, width: keyWidth, height: labelHeight)
+    changeButton.frame = NSRect(x: max(0, bounds.width - buttonWidth), y: (bounds.height - buttonHeight) / 2, width: buttonWidth, height: buttonHeight)
+    let startX = keyWidth + 14
+    let availableForName = max(1, changeButton.frame.minX - startX - 28)
+    iconView.frame = NSRect(x: startX, y: (bounds.height - 16) / 2, width: 16, height: 16)
+    nameLabel.frame = NSRect(x: startX + 22, y: (bounds.height - labelHeight) / 2, width: availableForName, height: labelHeight)
+  }
+}
+
 private final class EDPropertiesBody: EDView {
   private let tabs = [NL("常规"), NL("详细信息"), NL("权限")].map { EDButton(title: $0, style: .tab) }
   private let content = EDScrollingBody()
   private let identity: EDPropertyIdentity
   private var values: EDPropertyValues
   private var section = 0
+  private var defaultApp: (name: String, icon: NSImage)?
+  private let changeDefaultApp: ((NSWindow, @escaping ((name: String, icon: NSImage)?) -> Void) -> Void)?
+  private var opensWithRow: EDOpensWithRow?
+  private var changingDefaultApp = false
   var name: ExplorerTextField { identity.name }
-  init(title: String, icon: NSImage?, values: [(String, String)], editable: Bool) {
+  init(title: String, icon: NSImage?, values: [(String, String)], editable: Bool, defaultApp: (name: String, icon: NSImage)? = nil, changeDefaultApp: ((NSWindow, @escaping ((name: String, icon: NSImage)?) -> Void) -> Void)? = nil) {
     identity = EDPropertyIdentity(title: title, icon: icon, editable: editable)
     self.values = EDPropertyValues(general: values)
+    self.defaultApp = defaultApp
+    self.changeDefaultApp = changeDefaultApp
     super.init(frame: .zero); content.bordered = true; addSubview(content)
     tabs[2].toolTip = NL("权限由文件系统或服务器提供；共享访问控制由服务器决定。")
     for (index, tab) in tabs.enumerated() {
@@ -989,6 +1048,28 @@ private final class EDPropertiesBody: EDView {
       } else {
         let row = EDMetadataRow(pair, keyWidth: 85)
         content.flow.add(row) { [weak row] width in row?.height(for: width) ?? 24 }
+      }
+      if section == 0 && pair.0 == NL("类型"), let defaultApp {
+        let row = opensWithRow ?? EDOpensWithRow(name: defaultApp.name, icon: defaultApp.icon, keyWidth: 85)
+        opensWithRow = row
+        row.changeButton.isEnabled = changeDefaultApp != nil && !changingDefaultApp
+        row.onChange = { [weak self] in
+          guard let self, !self.changingDefaultApp, let window = self.window else { return }
+          self.changingDefaultApp = true
+          self.opensWithRow?.changeButton.isEnabled = false
+          self.changeDefaultApp?(window) { [weak self] updated in
+            guard let self else { return }
+            self.changingDefaultApp = false
+            self.opensWithRow?.changeButton.isEnabled = self.changeDefaultApp != nil
+            if let updated {
+              self.defaultApp = updated
+              self.opensWithRow?.update(name: updated.name, icon: updated.icon)
+            }
+          }
+        }
+        content.flow.add(row) { [weak row] _ in row?.preferredHeight ?? 28 }
+        let separator = SurfaceView(); separator.color = ExplorerPalette.border
+        content.flow.add(separator) { _ in 1 }
       }
       if section == 0 && (pair.0 == NL("占用空间") || pair.0 == NL("修改日期")) {
         let separator = SurfaceView(); separator.color = ExplorerPalette.border

@@ -142,7 +142,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   let emptyLabel = label("", size: 15, color: ExplorerPalette.secondary)
   let spinner = NSProgressIndicator()
   let loadingView = ExplorerLoadingView()
-  let tabsBar = ExplorerTabBar(), navigationBar = SurfaceView(), commandBar = SurfaceView(), footer = SurfaceView(), sidebar = SurfaceView(), pane = SurfaceView()
+  let tabsBar = ExplorerTabBar(), navigationBar = SurfaceView(), commandBar = SurfaceView(), footer = SurfaceView(), sidebar = SidebarContainerView(), pane = SurfaceView()
   let tabsDocument = SurfaceView(), tabsScroll = NSScrollView(), sidebarScroll = NSScrollView(), sidebarDocument = SurfaceView()
   let errorBar = SurfaceView(), errorLabel = label("", size: 12)
   let errorClose = ExplorerButton(icon: "close"), exitSearch = ExplorerButton(title: NL("退出搜索"))
@@ -226,6 +226,12 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     specialView.onVolumesChanged = { [weak self] in self?.refreshProviderCloudDrives(force: true); self?.rebuildSidebar() }
     specialView.onConnected = { [weak self] address in self?.rememberServer(address) }
     sidebarScroll.drawsBackground = false; sidebarScroll.hasVerticalScroller = true; sidebarScroll.autohidesScrollers = true; sidebarScroll.documentView = sidebarDocument; sidebar.addSubview(sidebarScroll)
+    sidebar.onMouseMoved = { [weak self] in self?.updateSidebarHover() }
+    sidebar.onMouseExited = { ExplorerSidebarRow.clearCurrentHover() }
+    sidebarScroll.contentView.postsBoundsChangedNotifications = true
+    NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: sidebarScroll.contentView, queue: .main) { [weak self] _ in
+      self?.updateSidebarHover()
+    }
     errorBar.color = ExplorerPalette.errorSurface; errorBar.addSubview(errorLabel); errorBar.addSubview(errorClose); errorBar.addSubview(exitSearch); errorBar.addSubview(privacySettings)
     errorClose.onPress = { [weak self] in self?.lastError = nil; self?.operationError = nil; self?.needsFullDiskAccess = false; self?.render() }
     privacySettings.toolTip = NL("打开系统设置中的完全磁盘访问权限")
@@ -545,6 +551,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     return chosen.count == 1 && chosen[0].isDirectory && !chosen[0].isPackage && !viewingTrash && !isCloudLocation(chosen[0].url) ? chosen[0].url : nil
   }
   private func rebuildSidebar() {
+    ExplorerSidebarRow.clearCurrentHover()
     refreshProviderCloudDrives()
     let scroll = sidebarScroll.contentView.bounds.origin
     sidebarDocument.subviews.forEach { $0.removeFromSuperview() }; sidebarRows = []; placeRows = []
@@ -595,6 +602,30 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     sidebarDocument.frame.size = NSSize(width: sidebar.bounds.width, height: y + 8)
     placeMarker.identifier = NSUserInterfaceItemIdentifier("marker"); placeMarker.isHidden = true; sidebarDocument.addSubview(placeMarker)
     sidebarScroll.contentView.scroll(to: NSPoint(x: 0, y: min(scroll.y, max(0, y + 8 - sidebarScroll.contentSize.height)))); sidebarScroll.reflectScrolledClipView(sidebarScroll.contentView)
+  }
+  func updateSidebarHover() {
+    guard let window = view.window, window.isKeyWindow else {
+      ExplorerSidebarRow.clearCurrentHover()
+      return
+    }
+    let mouseInWindow = window.mouseLocationOutsideOfEventStream
+    let mouseInSidebar = sidebarScroll.convert(mouseInWindow, from: nil)
+    guard sidebarScroll.bounds.contains(mouseInSidebar) else {
+      ExplorerSidebarRow.clearCurrentHover()
+      return
+    }
+    let docPoint = sidebarDocument.convert(mouseInWindow, from: nil)
+    var found = false
+    for (_, row) in sidebarRows {
+      if row.frame.contains(docPoint) {
+        row.setHovered(true)
+        found = true
+        break
+      }
+    }
+    if !found {
+      ExplorerSidebarRow.clearCurrentHover()
+    }
   }
   private func sidebarMenu(_ url: URL, canEject: Bool, event: NSEvent) {
     guard let window = view.window else { return }
@@ -1328,6 +1359,9 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     var items: [ExplorerMenuItem] = []
     if let first {
       items = [ExplorerMenuItem(title: NL("打开"), icon: "folder", shortcut: shortcutHint("open"), action: { [weak self] in self?.openSelected() }), openWithMenu(chosen.map(\.url))]
+      if chosen.count == 1, NativeTerminal.isExecutableTarget(first.url) {
+        items.append(ExplorerMenuItem(title: NL("在终端中运行"), icon: "terminal", action: { [weak self] in self?.runInTerminal(first.url) }))
+      }
       if !first.isDirectory {
         items.append(ExplorerMenuItem(title: NL("使用文本编辑"), icon: "document", enabled: chosen.allSatisfy { !$0.isDirectory }, action: { [weak self] in self?.openAsText(chosen.map(\.url)) }))
         if NativeArchives.isArchive(first.url) {
@@ -1627,6 +1661,8 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   var deletionNetworkLocation: (URL) -> Bool? = NativeFileFailure.networkLocation
 #if EXPLORER_DELETION_TESTS
   var prepareDeletionItems: @Sendable ([URL]) throws -> [PreparedDeletion] = PreparedDeletion.prepare
+  var customChooseApplication: ((NSWindow, [URL], @escaping (URL?, Bool) -> Void) -> Void)?
+  var customOpenApplication: (([URL], URL) -> Void)?
 #endif
   private var networkDeletionHint: Bool { selectedEntries().contains { deletionNetworkLocation($0.url) == true } }
   private var deletionTitle: String { networkDeletionHint ? NL("删除") : NL("移到回收站") }
@@ -1772,6 +1808,17 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       }
     } catch { lastError = error.localizedDescription; render() }
   }
+  private func runInTerminal(_ url: URL) {
+    let dir = url.deletingLastPathComponent()
+    let command = NativeTerminal.executionCommand(for: url)
+    let selectedTerminal = defaults.string(forKey: NativeTerminal.preferenceKey) ?? ""
+    do {
+      try NativeTerminal.runCommand(command, in: dir, selected: selectedTerminal)
+    } catch {
+      lastError = error.localizedDescription
+      render()
+    }
+  }
   private func shareSelected() { let urls = selectedEntries().map(\.url); guard !urls.isEmpty, let button = commands["share"] else { return }; NSSharingServicePicker(items: urls).show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
   private func openSystemLocation(_ name: String) {
     if name == "airdrop" { NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app/Contents/Applications/AirDrop.app")) }
@@ -1835,9 +1882,60 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       guard let self, let expected = expectedIdentity else { return }
       self.runSingle { try FileActions.rename(entry.url, to: name, expectedIdentity: expected) }
     } : nil
+    let defaultApp: (name: String, icon: NSImage)?
+    let changeDefaultApp: ((NSWindow, @escaping ((name: String, icon: NSImage)?) -> Void) -> Void)?
+    if chosen.count == 1 && NativeOpenWith.supportsDefaultApplication(entry.url) {
+      let currentApp = NativeOpenWith.defaultApplication(for: entry.url)
+      let initialName = currentApp?.name ?? NL("未知应用")
+      let initialIcon = currentApp.flatMap { NSWorkspace.shared.icon(forFile: $0.url.path) } ?? ExplorerIcons.image("applications", size: 16)
+      defaultApp = (name: initialName, icon: initialIcon)
+      if !viewingTrash {
+        changeDefaultApp = { [weak self] dialogWindow, updateRow in
+          let handleApp: (URL?) -> Void = { [weak self] app in
+            guard let app else { updateRow(nil); return }
+            self?.operationError = nil; self?.lastError = nil; self?.render()
+            NativeOpenWith.setDefaultApplication(app, for: [entry.url]) { [weak self] error in
+              if let error {
+                if !NativeOpenWith.isUserCancelled(error) {
+                  self?.operationError = error.localizedDescription
+                  self?.render()
+                }
+                updateRow(nil)
+                return
+              }
+              let newName = NativeOpenWith.displayName(for: app)
+              let newIcon = NSWorkspace.shared.icon(forFile: app.path)
+              updateRow((name: newName, icon: newIcon))
+              IconLoader.shared.clear()
+              self?.refreshVisibleIcons()
+            }
+          }
+          #if EXPLORER_DELETION_TESTS
+          if let custom = self?.customChooseApplication {
+            custom(dialogWindow, [entry.url]) { app, _ in handleApp(app) }
+            return
+          }
+          #endif
+          let panel = NSOpenPanel()
+          panel.canChooseDirectories = false
+          panel.canChooseFiles = true
+          panel.allowedContentTypes = [.applicationBundle]
+          panel.directoryURL = URL(fileURLWithPath: "/Applications")
+          panel.title = NL("选择其他应用")
+          panel.prompt = NL("确定")
+          panel.beginSheetModal(for: dialogWindow) { response in
+            if response == .OK, let app = panel.url { handleApp(app) }
+            else { handleApp(nil) }
+          }
+        }
+      } else { changeDefaultApp = nil }
+    } else {
+      defaultApp = nil
+      changeDefaultApp = nil
+    }
     let present: (NSImage) -> Void = { [weak self, weak window] icon in
       guard let self, let window, window.isVisible, self.selectedPaths == selection else { return }
-      ExplorerDialogs.properties(in: window, title: title, icon: icon, values: initial, rename: rename, load: {
+      ExplorerDialogs.properties(in: window, title: title, icon: icon, values: initial, defaultApp: defaultApp, changeDefaultApp: changeDefaultApp, rename: rename, load: {
         let task = Task.detached(priority: .utility) { try FilePropertiesReader.read(urls) }
         let result = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
         var values = Array(initial.prefix(2)) + [(NL("大小"), ExplorerFormat.size(result.size)), (NL("占用空间"), ExplorerFormat.size(result.allocated) + NL("（{0} 字节）", result.allocated.formatted(.number.locale(NativeLanguage.formatLocale))))]
@@ -2118,12 +2216,76 @@ extension BrowserController {
       var choose = choose; choose.divider = !items.isEmpty; items.append(choose); return items
     })
   }
-  private func chooseApplication(_ urls: [URL]) {
+  static func alwaysUseCheckbox(for urls: [URL]) -> NSButton? {
+    let fileURLs = urls.filter { NativeOpenWith.supportsDefaultApplication($0) }
+    guard !fileURLs.isEmpty else { return nil }
+    let rawExtensions = Set(fileURLs.map { $0.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+    let checkboxTitle: String
+    if rawExtensions.count == 1, let ext = rawExtensions.first, !ext.isEmpty {
+      checkboxTitle = NL("始终使用此应用打开 .{0} 文件", ext)
+    } else if rawExtensions.contains(where: { !$0.isEmpty }) || fileURLs.count > 1 {
+      checkboxTitle = NL("始终使用此应用打开此类文件")
+    } else {
+      checkboxTitle = NL("始终使用此应用打开此文件")
+    }
+    let button = NSButton(checkboxWithTitle: checkboxTitle, target: nil, action: nil)
+    button.font = ExplorerTypography.font()
+    button.state = .off
+    button.identifier = NSUserInterfaceItemIdentifier("always-use-app-checkbox")
+    button.sizeToFit()
+    return button
+  }
+  func chooseApplication(_ urls: [URL]) {
     guard let window = view.window else { return }
+    let hasFiles = urls.contains { NativeOpenWith.supportsDefaultApplication($0) }
+    let handleSelection: (URL?, Bool) -> Void = { [weak self] app, always in
+      guard let app else { return }
+      self?.operationError = nil; self?.lastError = nil; self?.render()
+      if always && hasFiles {
+        NativeOpenWith.setDefaultApplication(app, for: urls) { [weak self] error in
+          if let error {
+            if !NativeOpenWith.isUserCancelled(error) {
+              self?.operationError = error.localizedDescription
+              self?.render()
+            }
+          } else {
+            IconLoader.shared.clear()
+            self?.refreshVisibleIcons()
+          }
+          self?.open(urls, with: app)
+        }
+      } else {
+        self?.open(urls, with: app)
+      }
+    }
+    #if EXPLORER_DELETION_TESTS
+    if let custom = customChooseApplication {
+      custom(window, urls, handleSelection)
+      return
+    }
+    #endif
     let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.canChooseFiles = true; panel.allowedContentTypes = [.applicationBundle]; panel.directoryURL = URL(fileURLWithPath: "/Applications"); panel.title = NL("选择其他应用"); panel.prompt = NL("打开")
-    panel.beginSheetModal(for: window) { [weak self] response in if response == .OK, let app = panel.url { self?.open(urls, with: app) } }
+    var checkbox: NSButton?
+    if let button = Self.alwaysUseCheckbox(for: urls) {
+      let accessory = NSView(frame: NSRect(x: 0, y: 0, width: max(380, button.frame.width + 20), height: 32))
+      button.frame = NSRect(x: 10, y: 4, width: max(360, accessory.frame.width - 20), height: 24)
+      accessory.addSubview(button)
+      panel.accessoryView = accessory
+      checkbox = button
+    }
+    panel.beginSheetModal(for: window) { response in
+      if response == .OK, let app = panel.url {
+        handleSelection(app, checkbox?.state == .on)
+      }
+    }
   }
   private func open(_ urls: [URL], with application: URL) {
+    #if EXPLORER_DELETION_TESTS
+    if let custom = customOpenApplication {
+      custom(urls, application)
+      return
+    }
+    #endif
     NSWorkspace.shared.open(urls, withApplicationAt: application, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
       if let error { DispatchQueue.main.async { self?.operationError = error.localizedDescription; self?.render() } }
     }
