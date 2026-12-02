@@ -230,7 +230,7 @@ final class ExplorerTabViewTemplateSettings {
 final class ExplorerTabView: NSView {
   private static let footRadius: CGFloat = 4
   static let bodyWidth: CGFloat = 214
-  static let size = NSSize(width: bodyWidth + 2 * footRadius, height: 32)
+  static let size = NSSize(width: bodyWidth + 2 * footRadius, height: 36)
 
   var header: Any? { didSet { updateHeader() } }
   var headerTemplate: ((Any?) -> NSView)? { didSet { updateHeader() } }

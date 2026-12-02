@@ -478,12 +478,12 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     let sidebarWidth: CGFloat = navigationPane ? (width <= 900 ? 175 : width <= 1100 ? 185 : 208) : 0
     let paneWidth: CGFloat = paneMode.isEmpty ? 0 : (width <= 900 ? 242 : 276)
     let tabSize = ExplorerTabView.size
-    let tabTopInset: CGFloat = 8
+    let tabTopInset: CGFloat = 12
     tabsBar.frame = NSRect(x: 0, y: 0, width: width, height: tabTopInset + tabSize.height)
-    navigationBar.frame = NSRect(x: 0, y: tabsBar.frame.maxY, width: width, height: 48)
-    commandBar.frame = NSRect(x: 0, y: navigationBar.frame.maxY, width: width, height: 48)
+    navigationBar.frame = NSRect(x: 0, y: tabsBar.frame.maxY, width: width, height: 61)
+    commandBar.frame = NSRect(x: 0, y: navigationBar.frame.maxY, width: width, height: 57)
     let bodyTop = commandBar.frame.maxY
-    let footerHeight = max(25, ExplorerTypography.lineHeight + 7)
+    let footerHeight = max(30, ExplorerTypography.lineHeight + 14)
     footer.frame = NSRect(x: 0, y: height - footerHeight, width: width, height: footerHeight)
     let bodyHeight = max(0, height - bodyTop - footerHeight), errorHeight: CGFloat = lastError == nil && !searchActive ? 0 : 35
     sidebar.frame = NSRect(x: 0, y: bodyTop, width: sidebarWidth, height: bodyHeight); sidebar.isHidden = !navigationPane
@@ -713,7 +713,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     refreshProviderCloudDrives()
     let scroll = sidebarScroll.contentView.bounds.origin
     sidebarDocument.subviews.forEach { $0.removeFromSuperview() }; sidebarRows = []; placeRows = []
-    let rowHeight = max(32, ExplorerTypography.rowHeight)
+    let rowHeight = max(36, ExplorerTypography.rowHeight)
     var y: CGFloat = 10
     func divider() { let line = SurfaceView(frame: NSRect(x: 20, y: y + 10, width: max(0, sidebar.bounds.width - 40), height: 1)); line.color = ExplorerPalette.border; line.identifier = NSUserInterfaceItemIdentifier("divider"); sidebarDocument.addSubview(line); y += 21 }
     func row(_ title: String, _ url: URL, _ icon: String, level: Int = 0, pinned: Bool = false, canEject: Bool = false) {
