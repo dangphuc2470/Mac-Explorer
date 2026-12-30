@@ -10,9 +10,11 @@ public struct FileTransferProblem: Sendable {
   public var moving: Bool = false
   public var collision: Bool = false
   public let canReplace: Bool
-  public init(source: URL, destination: URL, message: String, propertyLoss: Bool, moving: Bool = false, collision: Bool = false, canReplace: Bool = false) {
+  public let smbCopyAttribute: String?
+  public init(source: URL, destination: URL, message: String, propertyLoss: Bool, moving: Bool = false, collision: Bool = false, canReplace: Bool = false, smbCopyAttribute: String? = nil) {
     self.source = source; self.destination = destination; self.message = message; self.propertyLoss = propertyLoss; self.moving = moving; self.collision = collision
     self.canReplace = canReplace
+    self.smbCopyAttribute = propertyLoss && !moving ? smbCopyAttribute : nil
   }
 }
 public enum FileTransferMode: Sendable { case system, serverSide }
@@ -29,6 +31,7 @@ public struct FileTransferProgress: Sendable {
 /// One user operation, shared by its background worker and window. Never process-global.
 public final class FileTransferControl: @unchecked Sendable {
   private let lock = NSLock()
+  private let problemLock = NSLock()
   private var cancelled = false
   private var lastProgress = Date.distantPast
   private var lastSource: URL?
@@ -49,6 +52,8 @@ public final class FileTransferControl: @unchecked Sendable {
   public var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
   func check() throws { if isCancelled { throw CancellationError() } }
   func decide(_ problem: FileTransferProblem) -> FileTransferDecision {
+    // Parallel file workers share a single sheet. Never hold the cancellation lock while waiting.
+    problemLock.lock(); defer { problemLock.unlock() }
     if isCancelled { return .cancel }
     let started = ProcessInfo.processInfo.systemUptime
     let decision = onProblem?(problem) ?? .skip
@@ -67,8 +72,15 @@ public final class FileTransferControl: @unchecked Sendable {
     lock.lock(); let depth = timingDepth; lock.unlock()
     onTiming?(FileTransferTiming(stage: stage, seconds: max(0, seconds), depth: depth, succeeded: succeeded, metrics: metrics))
   }
+  internal var hasProgressObserver: Bool { onProgress != nil }
+  internal var hasProblemHandler: Bool { onProblem != nil }
+  internal var hasTimingOrPhaseObserver: Bool { onTiming != nil || onPhase != nil }
+
   public static func measure<T>(_ control: FileTransferControl?, _ stage: String, phase: FileTransferPhase, _ body: () throws -> T) rethrows -> T {
     guard let control else { return try body() }
+    if PerfConfig.o7BatchTransferAndTrash && !control.hasTimingOrPhaseObserver {
+      return try body()
+    }
     control.setPhase(phase)
     control.lock.lock(); let depth = control.timingDepth; control.timingDepth += 1; control.lock.unlock()
     let start = ProcessInfo.processInfo.systemUptime
@@ -89,6 +101,7 @@ public final class FileTransferControl: @unchecked Sendable {
     lock.lock(); defer { lock.unlock() }; return serverSideSources.contains { $0.path == source.path || $0.path.hasPrefix(source.path + "/") }
   }
   func report(_ source: URL, completed: Int64, total: Int64, mode: FileTransferMode = .system) {
+    if PerfConfig.o7BatchTransferAndTrash && onProgress == nil { return }
     let now = Date(), observed = ProcessInfo.processInfo.systemUptime
     lock.lock()
     let speed = rate.sample(source: source, mode: mode, completed: completed, at: observed)
@@ -124,37 +137,74 @@ enum NativeTransferCopy {
     var failureCode: Int32 = 0
     var failureHandled = false
     var retryRequested = false
+    var smbMetadataCopy = false
+    var acceptedAttributes = Set<String>()
+    var replayingMetadata = false
+    var acceptedError: Int32?
     let destination: URL
     let moving: Bool
     init(_ control: FileTransferControl?, _ source: URL, _ destination: URL, _ total: Int64, _ moving: Bool) { self.control = control; self.source = source; self.destination = destination; self.total = total; self.moving = moving }
   }
   private static let callback: copyfile_callback_t = { what, stage, state, source, _, context in
+    let callbackError = errno
     guard let context else { return COPYFILE_QUIT }
     let value = Unmanaged<State>.fromOpaque(context).takeUnretainedValue()
     if value.control?.isCancelled == true { return COPYFILE_QUIT }
-    if what == COPYFILE_COPY_XATTR { value.control?.setPhase(.properties) }
+    var attribute: UnsafePointer<CChar>?
+    if what == COPYFILE_COPY_XATTR {
+      value.control?.setPhase(.properties)
+      if let state, stage == COPYFILE_ERR || (stage == COPYFILE_START && value.replayingMetadata) {
+        _ = copyfile_state_get(state, UInt32(COPYFILE_STATE_XATTRNAME), &attribute)
+      }
+      if stage == COPYFILE_START, let attribute, value.acceptedAttributes.contains(String(cString: attribute)) {
+        return COPYFILE_SKIP
+      }
+    }
     if stage == COPYFILE_ERR {
-      value.failureCode = errno
+      value.failureCode = callbackError
       if what == COPYFILE_COPY_XATTR {
-        var attribute: UnsafePointer<CChar>?
-        if let state { _ = copyfile_state_get(state, UInt32(COPYFILE_STATE_XATTRNAME), &attribute) }
         let underlying = NSError(domain: NSPOSIXErrorDomain, code: Int(value.failureCode))
-        let message = attribute.map { NL("系统或目标卷拒绝写入扩展属性“{0}”（错误码 {1}）。", String(cString: $0), String(value.failureCode)) } ?? underlying.localizedDescription
-        let error = NSError(domain: NSPOSIXErrorDomain, code: underlying.code, userInfo: [NSLocalizedDescriptionKey: message])
-        let choice = value.control?.decide(FileTransferProblem(source: value.source, destination: value.destination, message: error.localizedDescription, propertyLoss: true, moving: value.moving)) ?? .skip
+        let name = attribute.flatMap { String(validatingUTF8: $0) }
+        let message = name.map { NL("系统或目标卷拒绝写入扩展属性“{0}”（错误码 {1}）。", $0, String(value.failureCode)) } ?? underlying.localizedDescription
+        // Never generalize consent to resource forks, quarantine, unknown streams or moves.
+        let repeatable = name.flatMap { name -> String? in
+          guard value.smbMetadataCopy, [EPERM, EACCES, ENOTSUP, EOPNOTSUPP].contains(callbackError),
+                name.hasPrefix("com.apple.metadata:") || ["com.apple.provenance", "com.apple.FinderInfo", "com.apple.lastuseddate#PS"].contains(name) else { return nil }
+          return name
+        }
+        let choice = value.control?.decide(FileTransferProblem(source: value.source, destination: value.destination, message: message, propertyLoss: true, moving: value.moving, smbCopyAttribute: repeatable)) ?? .skip
         value.failureHandled = value.control != nil && (choice == .skip || choice == .cancel)
         // The system xattr error callback treats CONTINUE as accepting the failure,
         // not retrying fsetxattr. Stop this attempt and rerun metadata explicitly.
         if choice == .retry { value.retryRequested = true; return COPYFILE_QUIT }
-        if choice == .continueWithoutProperties { value.propertiesLost = true; return COPYFILE_CONTINUE }
+        if choice == .continueWithoutProperties {
+          value.propertiesLost = true
+          value.failureCode = 0 // Don't misreport a subsequent ACL or I/O failure as this refusal.
+          if let repeatable {
+            value.acceptedAttributes.insert(repeatable)
+            value.acceptedError = callbackError
+          }
+          return COPYFILE_CONTINUE
+        }
       }
       return COPYFILE_QUIT
     }
     if what == COPYFILE_COPY_DATA, let state {
+      if PerfConfig.o7BatchTransferAndTrash && value.control?.hasProgressObserver != true {
+        if value.control?.hasTimingOrPhaseObserver == true {
+          value.control?.setPhase(.copying)
+        }
+        return COPYFILE_CONTINUE
+      }
       var copied: off_t = 0
       if copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &copied) == 0 {
         let path = source.map { String(cString: $0) } ?? value.source.path
-        value.completed += max(0, copied - (value.files[path] ?? 0)); value.files[path] = copied
+        value.completed += max(0, copied - (value.files[path] ?? 0))
+        if PerfConfig.o7BatchTransferAndTrash && stage == COPYFILE_FINISH {
+          value.files.removeValue(forKey: path)
+        } else {
+          value.files[path] = copied
+        }
         value.control?.setPhase(.copying)
         value.control?.report(value.source, completed: min(value.completed, value.total), total: value.total)
         if value.total > 0 && value.completed >= value.total { value.control?.setPhase(.properties) }
@@ -162,12 +212,12 @@ enum NativeTransferCopy {
     }
     return COPYFILE_CONTINUE
   }
-  static func copy(_ source: URL, to destination: URL, total: Int64, control: FileTransferControl?, moving: Bool) throws -> Bool {
-    try run(source, to: destination, total: total, control: control, moving: moving, descriptors: nil, hooks: Hooks())
+  static func copy(_ source: URL, to destination: URL, total: Int64, control: FileTransferControl?, moving: Bool, recursive: Bool = true) throws -> Bool {
+    try run(source, to: destination, total: total, control: control, moving: moving, descriptors: nil, hooks: Hooks(), recursive: recursive)
   }
   /// The caller exclusively creates and holds the destination; fcopyfile cannot replace a path.
   static func copyDescriptors(_ source: Int32, to destination: Int32, sourceURL: URL, destinationURL: URL, total: Int64, control: FileTransferControl?, moving: Bool, link: Bool, hooks: Hooks = Hooks()) throws -> Bool {
-    try run(sourceURL, to: destinationURL, total: total, control: control, moving: moving, descriptors: (source, destination, link), hooks: hooks)
+    try run(sourceURL, to: destinationURL, total: total, control: control, moving: moving, descriptors: (source, destination, link), hooks: hooks, recursive: true)
   }
   static func explicitACL(_ descriptor: Int32) throws -> String? {
     guard let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else {
@@ -194,7 +244,7 @@ enum NativeTransferCopy {
     defer { acl_free(text) }
     return String(cString: text)
   }
-  private static func run(_ source: URL, to destination: URL, total: Int64, control: FileTransferControl?, moving: Bool, descriptors: (Int32, Int32, Bool)?, hooks: Hooks) throws -> Bool {
+  private static func run(_ source: URL, to destination: URL, total: Int64, control: FileTransferControl?, moving: Bool, descriptors: (Int32, Int32, Bool)?, hooks: Hooks, recursive: Bool) throws -> Bool {
     try control?.check()
     var serverSide = false
     if let (from, to, link) = descriptors, !link, total > 0, let control, let provider = control.serverSideCopy,
@@ -213,7 +263,8 @@ enum NativeTransferCopy {
     guard copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), pointer) == 0,
           copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), context) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
     // No COPYFILE_MOVE: the transfer owns the separate, guarded source-cleanup step.
-    let flags = copyfile_flags_t(COPYFILE_DATA | COPYFILE_STAT | COPYFILE_XATTR | COPYFILE_ACL | COPYFILE_RECURSIVE | COPYFILE_EXCL | COPYFILE_NOFOLLOW | COPYFILE_CLONE)
+    let recursiveBit: Int32 = recursive ? COPYFILE_RECURSIVE : 0
+    let flags = copyfile_flags_t(COPYFILE_DATA | COPYFILE_STAT | COPYFILE_XATTR | COPYFILE_ACL | recursiveBit | COPYFILE_EXCL | COPYFILE_NOFOLLOW | COPYFILE_CLONE)
     if !serverSide { control?.setPhase(.copying); control?.report(source, completed: 0, total: total) }
     func invoke(_ flags: copyfile_flags_t) -> Int32 {
       withExtendedLifetime(value) {
@@ -228,7 +279,17 @@ enum NativeTransferCopy {
         let failureCode = value.failureCode == 0 ? errno : value.failureCode
         try control?.check()
         if value.retryRequested { throw Retry() }
-        guard result == 0 else { throw Failure(underlying: NSError(domain: NSPOSIXErrorDomain, code: Int(failureCode)), handled: value.failureHandled) }
+        // Some SMB metadata passes still fail after CONTINUE. Replay only metadata once,
+        // skipping the explicitly accepted names at START; never drop the whole XATTR set.
+        if result != 0, !value.replayingMetadata, !value.failureHandled, value.failureCode == 0,
+           let accepted = value.acceptedError, failureCode == accepted {
+          value.replayingMetadata = true
+          throw Retry()
+        }
+        // A callback can veto an attribute even when the outer copy reports success.
+        guard result == 0, value.failureCode == 0, !value.failureHandled else {
+          throw Failure(underlying: NSError(domain: NSPOSIXErrorDomain, code: Int(failureCode)), handled: value.failureHandled)
+        }
       }
     }
     if let (from, to, link) = descriptors, !link,
@@ -244,7 +305,9 @@ enum NativeTransferCopy {
           guard (hooks.synchronize?(to) ?? fsync(to)) == 0 else { throw VerifiedTransfer.posix() }
         }
       }
+      value.smbMetadataCopy = !moving
       while true {
+        value.acceptedError = nil
         do {
           try checkedCopy(copyfile_flags_t(COPYFILE_STAT | COPYFILE_XATTR | COPYFILE_ACL), stage: "copy.metadata", phase: .properties)
           break

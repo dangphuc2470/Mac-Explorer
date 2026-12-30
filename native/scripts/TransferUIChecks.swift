@@ -22,6 +22,31 @@ import ObjectiveC
   func resetSpringLoading() {}
 }
 
+/// The bytes don't exist until a coordinated reader requests them.
+private final class RemoteFilePresenter: NSObject, NSFilePresenter, @unchecked Sendable {
+  let presentedItemURL: URL?
+  let presentedItemOperationQueue = OperationQueue()
+  let bytes: Data
+  init(_ url: URL, _ bytes: Data) {
+    self.presentedItemURL = url; self.bytes = bytes
+    presentedItemOperationQueue.maxConcurrentOperationCount = 1
+  }
+  func relinquishPresentedItem(toReader reader: @escaping ((() -> Void)?) -> Void) {
+    try? bytes.write(to: presentedItemURL!)
+    reader(nil)
+  }
+}
+
+private final class DelayedFileURL: NSObject, NSPasteboardItemDataProvider {
+  let url: URL
+  var requests = 0
+  init(_ url: URL) { self.url = url }
+  func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+    requests += 1
+    item.setString(url.absoluteString, forType: type)
+  }
+}
+
 @main enum TransferUIChecks {
   @MainActor static func main() async {
     do { try await run() }
@@ -134,6 +159,17 @@ import ObjectiveC
       try fm.removeItem(at: moved)
     }
     board.clearContents(); board.writeObjects([target as NSURL])
+    browser.togglePin(target)
+    guard let sidebar = browser.sidebarDocument.subviews.compactMap({ $0 as? ExplorerSidebarRow }).first(where: { $0.placePath == target.path }) else {
+      throw NativeSmoke.Failure(description: "Missing pinned transfer destination")
+    }
+    let centre = TransferUIDrag(view: sidebar, board: board, point: NSPoint(x: 45, y: 18))
+    try check(sidebar.draggingEntered(centre).isEmpty && !sidebar.fileDropHovered, "Self-drop stays unhighlighted")
+    board.clearContents(); board.writeObjects([file as NSURL])
+    try check(!sidebar.draggingUpdated(centre).isEmpty && sidebar.fileDropHovered, "Sidebar highlights a valid file destination")
+    sidebar.draggingExited(centre)
+    try check(!sidebar.fileDropHovered, "Sidebar clears highlight on exit")
+    board.clearContents(); board.writeObjects([target as NSURL])
     let tab = browser.tabsDocument.subviews.compactMap { $0 as? ExplorerTabView }.first!
     let tabDrag = TransferUIDrag(view: tab, board: board, point: .zero)
     try check(tab.draggingEntered(tabDrag).isEmpty && !tab.performDragOperation(tabDrag), "Folder tabs reject their own folder without starting a transfer")
@@ -150,9 +186,50 @@ import ObjectiveC
     try check(browser.lastError == nil && duplicate != nil && (try Data(contentsOf: duplicate!.url)) == Data("existing".utf8), "Same-directory copying creates a numbered duplicate")
     try fm.removeItem(at: duplicate!.url)
     board.clearContents(); board.writeObjects([file as NSURL])
-    let trash = root.appendingPathComponent("trash")
+    let trash = root.appendingPathComponent(".Trash")
     try fm.createDirectory(at: trash, withIntermediateDirectories: false)
     browser.testTrashDirectory = trash
+    defaults.set(true, forKey: "skipTrashConfirmation")
+    let discard = source.appendingPathComponent("discard.txt")
+    try Data("recoverable".utf8).write(to: discard)
+    board.clearContents(); board.writeObjects([discard as NSURL])
+    guard let trashRow = browser.sidebarDocument.subviews.compactMap({ $0 as? ExplorerSidebarRow }).first(where: { $0.accessibilityLabel() == NL("回收站") }) else {
+      throw NativeSmoke.Failure(description: "Missing sidebar recycle bin")
+    }
+    let dragBoard = NSPasteboard(name: .init(suite + ".drag"))
+    defer { dragBoard.releaseGlobally() }
+    dragBoard.writeObjects([discard as NSURL])
+    board.clearContents(); board.writeObjects([file as NSURL])
+    let externalVersion = board.changeCount
+    let trashDrag = TransferUIDrag(view: trashRow, board: dragBoard, point: NSPoint(x: 45, y: 18))
+    try check(trashRow.draggingEntered(trashDrag).isEmpty && !trashRow.fileDropHovered, "Recycle bin rejects copy-only drags")
+    trashDrag.draggingSourceOperationMask = .move
+    try check(trashRow.draggingUpdated(trashDrag) == .move && trashRow.fileDropHovered, "Recycle bin highlights movable files")
+    try check(trashRow.performDragOperation(trashDrag) && !trashRow.fileDropHovered, "Recycle bin accepts the drop and clears highlighting")
+    let recycled = trash.appendingPathComponent(discard.lastPathComponent)
+    try await until { !browser.busy && !browser.loading && fm.fileExists(atPath: recycled.path) }
+    try check(board.changeCount == externalVersion, "Trashing a different file preserves external clipboard data")
+    try check(!fm.fileExists(atPath: discard.path) && fm.fileExists(atPath: file.path), "Drop recycles only the dragged file")
+    browser.undoFiles()
+    try await until { !browser.busy && !browser.loading && fm.fileExists(atPath: discard.path) }
+    try check(try Data(contentsOf: discard) == Data("recoverable".utf8) && !fm.fileExists(atPath: recycled.path), "Undo restores the dragged file intact")
+
+    let alias = source.appendingPathComponent("trash-alias"), prior = trash.appendingPathComponent("prior.txt")
+    try fm.createSymbolicLink(at: alias, withDestinationURL: trash)
+    try Data("prior".utf8).write(to: prior)
+    board.clearContents(); board.writeObjects([discard as NSURL, alias.appendingPathComponent("prior.txt") as NSURL])
+    guard let currentTrash = browser.sidebarDocument.subviews.compactMap({ $0 as? ExplorerSidebarRow }).first(where: { $0.accessibilityLabel() == NL("回收站") }) else {
+      throw NativeSmoke.Failure(description: "Missing sidebar recycle bin after undo")
+    }
+    let mixed = TransferUIDrag(view: currentTrash, board: board, point: NSPoint(x: 45, y: 18))
+    mixed.draggingSourceOperationMask = .move
+    _ = currentTrash.performDragOperation(mixed)
+    try await until { !browser.busy && !browser.loading }
+    try check(fm.fileExists(atPath: discard.path) && fm.fileExists(atPath: prior.path) &&
+              (try Data(contentsOf: discard)) == Data("recoverable".utf8) && (try Data(contentsOf: prior)) == Data("prior".utf8) &&
+              !fm.fileExists(atPath: recycled.path), "Reject the whole drop when a parent symlink leads into Trash")
+    try fm.removeItem(at: alias); try fm.removeItem(at: prior)
+
     for action in ["skip", "sheet-cancel", "escape", "cancel", "close", "keep-both", "retry", "replace"] {
       fputs("Collision fixture: \(action)\n", stderr)
       if action == "replace" { try Data("replace-original".utf8).write(to: existing) }
@@ -191,6 +268,33 @@ import ObjectiveC
     browser.runTransferOperation(panel: next) { control in FileActions.transfer([file], to: empty, move: false, control: control) }
     try await until { !browser.busy && fm.fileExists(atPath: empty.appendingPathComponent("item.txt").path) }
     try check(try Data(contentsOf: empty.appendingPathComponent("item.txt")) == Data("source".utf8), "A new transfer succeeds in the same browser after collision cancellation")
+    do {
+      let panel = NativeTransferPanel(parent: nil, showsWindows: false)
+      let name = "com.apple.provenance"
+      func refusal(_ attribute: String, moving: Bool = false) -> FileTransferProblem {
+        FileTransferProblem(source: file, destination: existing, message: attribute, propertyLoss: true, moving: moving, smbCopyAttribute: attribute)
+      }
+      var replies = [FileTransferDecision]()
+      for response in [NSApplication.ModalResponse.alertFirstButtonReturn, .alertSecondButtonReturn] {
+        panel.problem(refusal(name)) { replies.append($0) }
+        guard let alert = panel.pendingAlert?.0 else { throw NativeSmoke.Failure(description: "Missing SMB attribute consent sheet") }
+        try check(alert.suppressionButton?.state == .off, "Remembering an SMB attribute refusal requires explicit opt-in")
+        alert.suppressionButton?.state = .on
+        panel.resolve(alert, response: response)
+      }
+      panel.problem(refusal(name)) { replies.append($0) }
+      try check(replies == [.retry, .continueWithoutProperties, .continueWithoutProperties] && panel.pendingAlert == nil, "Only Copy anyway remembers the refused attribute for this transfer")
+      panel.problem(refusal("com.apple.FinderInfo")) { replies.append($0) }
+      try check(panel.pendingAlert != nil, "A different attribute still asks for consent")
+      if let alert = panel.pendingAlert?.0 { panel.resolve(alert, response: .alertThirdButtonReturn) }
+      panel.problem(refusal(name, moving: true)) { replies.append($0) }
+      try check(panel.pendingAlert?.0.showsSuppressionButton == false, "A move never reuses the copy exception")
+      panel.close()
+      let fresh = NativeTransferPanel(parent: nil, showsWindows: false)
+      fresh.problem(refusal(name)) { replies.append($0) }
+      try check(fresh.pendingAlert != nil, "SMB attribute consent never carries over to another transfer")
+      fresh.close()
+    }
     for login in [false, true] {
       let panel = NativeTransferPanel(parent: nil, showsWindows: false); panel.control = FileTransferControl()
       var replies = 0
@@ -207,6 +311,108 @@ import ObjectiveC
     panel.present(second) { _ in answers.append("second") }; panel.resolve(first, response: .abort)
     try check(answers == ["first"] && panel.pendingAlert?.0 === second, "A late callback cannot resolve the next sheet")
     panel.close(); try check(answers == ["first", "second"], "Closing the panel releases any final pending reply")
+    // A private board simulates Windows App's delayed file URL. Do not touch
+    // the user's clipboard, TCC settings, or real Remote Desktop container.
+    let container = root.resolvingSymlinksInPath().appendingPathComponent("Data/tmp", isDirectory: true)
+    let batch = container.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let pasteTarget = root.appendingPathComponent("paste", isDirectory: true)
+    for directory in [batch, pasteTarget] { try fm.createDirectory(at: directory, withIntermediateDirectories: true) }
+    let remote = batch.appendingPathComponent("远程 file #1.zip")
+    let copied = pasteTarget.appendingPathComponent(remote.lastPathComponent)
+    let remoteBytes = Data((0..<4097).map { UInt8(truncatingIfNeeded: $0) })
+    func placeholder(_ file: URL) throws {
+      try Data().write(to: file)
+      let handle = try FileHandle(forWritingTo: file)
+      defer { try? handle.close() }
+      try handle.truncate(atOffset: UInt64(remoteBytes.count))
+    }
+    try placeholder(remote)
+    let presenter = RemoteFilePresenter(remote, remoteBytes)
+    NSFileCoordinator.addFilePresenter(presenter)
+    defer { NSFileCoordinator.removeFilePresenter(presenter) }
+    var paste = WindowsAppPaste(root: container)
+    try check(paste.matches(remote) && !paste.matches(file) &&
+      !paste.matches(container.appendingPathComponent("not-a-batch/name.zip")) &&
+      !paste.matches(batch.appendingPathComponent("sub/path.zip")) &&
+      !paste.matches(URL(string: "file://remote.invalid" + remote.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)!),
+      "Remote authorization is restricted to local Windows App batch URLs")
+    let link = batch.appendingPathComponent("linked")
+    try fm.createSymbolicLink(at: link, withDestinationURL: file)
+    do { _ = try paste.requiresPermission([link]); throw NativeSmoke.Failure(description: "Accepted a linked RDP source") }
+    catch WindowsAppPaste.Failure.changed { checks.append("Remote source links are rejected before authorization") }
+    browser.navigate(to: pasteTarget)
+    try await until { !browser.loading && browser.directory.path == pasteTarget.path }
+    let provider = DelayedFileURL(remote)
+    let item = NSPasteboardItem()
+    item.setDataProvider(provider, forTypes: [.fileURL])
+    board.clearContents(); board.writeObjects([item])
+    let before = board.changeCount
+    paste.requestFolder = { _, _ in preconditionFailure("Readable clipboard sources need no grant") }
+    browser.windowsAppPaste = paste
+    browser.reload(); try await until { !browser.loading }
+    try check(provider.requests == 0, "Reload does not materialize a promised file URL")
+    browser.executeAction("paste"); try await until { !browser.busy && !browser.loading }
+    try check(provider.requests > 0 && board.changeCount == before, "Explicit paste requests the file URL and leaves the clipboard intact")
+    try check(try Data(contentsOf: copied) == remoteBytes && Data(contentsOf: remote) == remoteBytes, "Remote copy preserves both source and destination bytes")
+    browser.executeAction("undo"); try await until { !browser.busy && !browser.loading }
+    try check(!fm.fileExists(atPath: copied.path) && fm.fileExists(atPath: remote.path), "Undo removes only the pasted copy into fixture Trash")
+    let marker = root.appendingPathComponent("access-granted")
+    paste.requiresPermission = { _ in !FileManager.default.fileExists(atPath: marker.path) }
+    paste.requestFolder = { _, _ in nil }
+    browser.windowsAppPaste = paste
+    browser.executeAction("paste"); try await until { !browser.busy }
+    try check(!fm.fileExists(atPath: copied.path) && board.changeCount == before, "Cancelling folder access preserves the board and target")
+    paste.requestFolder = { _, _ in container.deletingLastPathComponent() }
+    browser.windowsAppPaste = paste
+    browser.executeAction("paste"); try await until { !browser.busy }
+    try check(!fm.fileExists(atPath: copied.path) && defaults.data(forKey: WindowsAppPaste.bookmarkKey) == nil, "A broader folder is never accepted or saved")
+    paste.requestFolder = { _, requested in requested }
+    browser.windowsAppPaste = paste
+    browser.executeAction("paste"); try await until { !browser.busy }
+    try check(!fm.fileExists(atPath: copied.path) && defaults.data(forKey: WindowsAppPaste.bookmarkKey) == nil, "Still-denied access cannot start a transfer")
+    paste.requestFolder = { _, requested in
+      try? Data().write(to: marker)
+      board.clearContents(); board.writeObjects([file as NSURL])
+      return requested
+    }
+    browser.windowsAppPaste = paste
+    browser.executeAction("paste"); try await until { !browser.busy }
+    try check(!fm.fileExists(atPath: copied.path) && !fm.fileExists(atPath: pasteTarget.appendingPathComponent(file.lastPathComponent).path), "A changed clipboard invalidates pending paste")
+    try fm.removeItem(at: marker)
+    defaults.removeObject(forKey: WindowsAppPaste.bookmarkKey)
+    let another = batch.appendingPathComponent("empty.txt")
+    try Data().write(to: another)
+    board.clearContents(); board.writeObjects([remote as NSURL, another as NSURL])
+    paste.requestFolder = { _, requested in try? Data().write(to: marker); return requested }
+    browser.windowsAppPaste = paste
+    browser.executeAction("move-here"); try await until { !browser.busy && !browser.loading }
+    try check(try Data(contentsOf: copied) == remoteBytes && Data(contentsOf: remote) == remoteBytes &&
+      Data(contentsOf: pasteTarget.appendingPathComponent(another.lastPathComponent)).isEmpty && fm.fileExists(atPath: another.path),
+      "Authorization resumes a multi-file paste as copy even for Move Items Here")
+    let tree = batch.appendingPathComponent("tree", isDirectory: true)
+    let nested = tree.appendingPathComponent("nested/item")
+    try fm.createDirectory(at: nested.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try placeholder(nested)
+    let rejected = WindowsAppClipboard.copy([tree], remote: [tree], to: pasteTarget, control: FileTransferControl())
+    try check(rejected.errors.count == 1 && !fm.fileExists(atPath: pasteTarget.appendingPathComponent("tree").path),
+      "A nested expired promise prevents publishing the folder")
+    try remoteBytes.write(to: nested)
+    let delivered = WindowsAppClipboard.copy([tree], remote: [tree], to: pasteTarget, control: FileTransferControl())
+    try check(try delivered.errors.isEmpty && Data(contentsOf: pasteTarget.appendingPathComponent("tree/nested/item")) == remoteBytes,
+      "Delivered remote folders preserve nested content")
+    let expired = batch.appendingPathComponent("expired.zip")
+    try placeholder(expired)
+    let partial = WindowsAppClipboard.copy([expired, file], remote: [expired], to: pasteTarget, control: FileTransferControl())
+    try check(partial.errors.count == 1 && !fm.fileExists(atPath: pasteTarget.appendingPathComponent(expired.lastPathComponent).path) &&
+      partial.succeeded.count == 1 && partial.changes.count == 1, "Expired sparse promises fail without publishing zeros or suppressing a valid item")
+    let cancelled = FileTransferControl()
+    cancelled.cancel()
+    let aborted = WindowsAppClipboard.copy([remote], remote: [remote], to: pasteTarget, control: cancelled)
+    try check(aborted.succeeded.isEmpty && aborted.changes.isEmpty && !aborted.errors.isEmpty, "Cancelled remote paste never publishes an item")
+    try Data("keep".utf8).write(to: copied)
+    let collision = WindowsAppClipboard.copy([remote], remote: [remote], to: pasteTarget, control: FileTransferControl())
+    try check(try collision.succeeded.isEmpty && Data(contentsOf: copied) == Data("keep".utf8) &&
+      Data(contentsOf: remote) == remoteBytes, "Remote copy uses the normal no-overwrite collision policy")
     try await Task.sleep(nanoseconds: 350_000_000)
     try check(!NSApp.windows.contains { $0.isVisible }, "Transfer checks never display or focus a window, including delayed progress panels")
     try JSONSerialization.data(withJSONObject: ["passed": true, "checks": checks], options: [.prettyPrinted]).write(to: URL(fileURLWithPath: CommandLine.arguments[2]).appendingPathComponent("report.json"))

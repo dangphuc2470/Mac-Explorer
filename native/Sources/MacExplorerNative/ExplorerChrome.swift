@@ -84,14 +84,15 @@ final class ExplorerButton: NSButton {
   var onContextMenu: ((NSEvent) -> Void)?
   var onFileDragValidate: ((NSDraggingInfo) -> NSDragOperation)?
   var onFileDrop: ((NSDraggingInfo) -> Bool)?
-  var active = false { didSet { needsDisplay = true } }
+  var active = false { didSet { if active != oldValue { updateBackground(animated: true) }; needsDisplay = true } }
   var iconColor: NSColor? { didSet { needsDisplay = true } }
   var iconName: String? { didSet { updateMetrics() } }
   var showsDropdown: Bool { didSet { updateMetrics() } }
   var iconDimension: CGFloat = 18 { didSet { updateMetrics() } }
   var horizontalPadding: CGFloat = 8 { didSet { updateMetrics() } }
-  private var hovered = false
-  private var fileDropHovered = false
+  private var hovered = false { didSet { if hovered != oldValue { updateBackground(animated: true) } } }
+  private var pressedState = false
+  private var fileDropHovered = false { didSet { if fileDropHovered != oldValue { updateBackground(animated: true) } } }
   private var hoverArea: NSTrackingArea?
 
   init(title: String = "", icon: String? = nil, dropdown: Bool = false, action: (() -> Void)? = nil) {
@@ -99,6 +100,8 @@ final class ExplorerButton: NSButton {
     showsDropdown = dropdown
     onPress = action
     super.init(frame: NSRect(x: 0, y: 0, width: 35, height: 34))
+    wantsLayer = true
+    layer?.cornerRadius = 4
     self.title = title
     font = explorerLabelFont
     isBordered = false
@@ -108,6 +111,7 @@ final class ExplorerButton: NSButton {
     self.action = #selector(pressed)
     registerForDraggedTypes([.fileURL] + ArchiveDrag.dropTypes)
     updateMetrics()
+    updateBackground(animated: false)
   }
 
   required init?(coder: NSCoder) { fatalError("Use init(title:icon:dropdown:action:)") }
@@ -116,7 +120,7 @@ final class ExplorerButton: NSButton {
   override var acceptsFirstResponder: Bool { isEnabled }
   override var mouseDownCanMoveWindow: Bool { false }
   override var title: String { didSet { updateMetrics() } }
-  override var isEnabled: Bool { didSet { needsDisplay = true } }
+  override var isEnabled: Bool { didSet { if isEnabled != oldValue { updateBackground(animated: false) }; needsDisplay = true } }
 
   override var intrinsicContentSize: NSSize {
     if title.isEmpty && !showsDropdown { return NSSize(width: 35, height: 34) }
@@ -154,6 +158,21 @@ final class ExplorerButton: NSButton {
     if hovered != inside { hovered = inside; needsDisplay = true }
   }
 
+  private func updateBackground(animated: Bool) {
+    guard let layer else { return }
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      let color: NSColor
+      if active || fileDropHovered || (isEnabled && (pressedState || cell?.isHighlighted == true)) {
+        color = ExplorerPalette.pressed
+      } else if hovered && isEnabled {
+        color = ExplorerPalette.hover
+      } else {
+        color = .clear
+      }
+      ExplorerMotion.animateBackgroundColor(layer, to: color.cgColor, animated: animated && window != nil)
+    }
+  }
+
   override func rightMouseDown(with event: NSEvent) {
     if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
     if let window, window.isVisible, !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
@@ -167,10 +186,19 @@ final class ExplorerButton: NSButton {
     let inside = explorerPointerIsInside(self)
     if hovered != inside { hovered = inside; needsDisplay = true }
   }
-  override func highlight(_ flag: Bool) { super.highlight(flag); needsDisplay = true }
+  override func highlight(_ flag: Bool) {
+    super.highlight(flag)
+    let next = flag && isEnabled
+    if pressedState != next {
+      pressedState = next
+      updateBackground(animated: true)
+      ExplorerMotion.animatePress(of: self, pressed: next)
+    }
+    needsDisplay = true
+  }
   override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
   override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
-  override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
+  override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); updateBackground(animated: false); needsDisplay = true }
 
   override func keyDown(with event: NSEvent) {
     if isEnabled && (event.keyCode == 36 || event.keyCode == 76) { performClick(nil) }
@@ -181,12 +209,6 @@ final class ExplorerButton: NSButton {
     effectiveAppearance.performAsCurrentDrawingAppearance {
       NSGraphicsContext.saveGraphicsState()
       defer { NSGraphicsContext.restoreGraphicsState() }
-      let background: NSColor? = active || fileDropHovered || (isEnabled && cell?.isHighlighted == true)
-        ? ExplorerPalette.pressed : (hovered && isEnabled ? ExplorerPalette.hover : nil)
-      if let background {
-        background.setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4).fill()
-      }
       let count = (iconName == nil ? 0 : 1) + (title.isEmpty ? 0 : 1) + (showsDropdown ? 1 : 0)
       let fixedWidth = (iconName == nil ? 0 : iconDimension) + (showsDropdown ? 12 : 0) + CGFloat(max(0, count - 1)) * 6
       let textWidth = min(ceil((title as NSString).size(withAttributes: [.font: explorerLabelFont]).width), max(0, bounds.width - horizontalPadding * 2 - fixedWidth))
@@ -232,6 +254,7 @@ final class ExplorerTabView: NSView {
   static let bodyWidth: CGFloat = 214
   static let size = NSSize(width: bodyWidth + 2 * footRadius, height: 36)
 
+  var tabID: UUID?
   var header: Any? { didSet { updateHeader() } }
   var headerTemplate: ((Any?) -> NSView)? { didSet { updateHeader() } }
   var iconSource: (() -> NSImage)? {
@@ -424,7 +447,10 @@ final class ExplorerTabView: NSView {
     return true
   }
   override func becomeFirstResponder() -> Bool { needsDisplay = true; return true }
-  override func resignFirstResponder() -> Bool { mousePressed = false; needsDisplay = true; return true }
+  override func resignFirstResponder() -> Bool {
+    if mousePressed { ExplorerMotion.animatePress(of: self, pressed: false) }
+    mousePressed = false; needsDisplay = true; return true
+  }
   override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 
   override func draw(_ dirtyRect: NSRect) {
@@ -493,6 +519,91 @@ final class ExplorerTabView: NSView {
     }
     image.cacheMode = .never
     return image
+  }
+}
+
+final class ExplorerSidebarDivider: NSView {
+  var onResize: ((CGFloat, Bool) -> Void)?
+  var onCancel: (() -> Void)?
+  private var dragStart: (pointer: CGFloat, width: CGFloat)?
+  private(set) var hovered = false
+  private var cursorPushed = false
+  var isDragging: Bool { dragStart != nil }
+  private var resizeCursor: NSCursor {
+    if #available(macOS 15, *) { return .columnResize }
+    return .resizeLeftRight
+  }
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+  }
+
+  required init?(coder: NSCoder) { fatalError() }
+
+  override var mouseDownCanMoveWindow: Bool { false }
+
+  override func resetCursorRects() {
+    addCursorRect(bounds, cursor: resizeCursor)
+  }
+
+  override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+  override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+  override func viewDidHide() { super.viewDidHide(); cancelInteraction() }
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if newWindow == nil { cancelInteraction() }
+    super.viewWillMove(toWindow: newWindow)
+  }
+  override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
+
+  override func draw(_ dirtyRect: NSRect) {
+    guard hovered || dragStart != nil else { return }
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      ExplorerPalette.accent.setFill()
+      NSRect(x: 0, y: 0, width: 2, height: bounds.height).fill()
+    }
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    // The handle starts on the last point of the sidebar and extends into the file pane.
+    dragStart = (event.locationInWindow.x, frame.minX + 1)
+    if !cursorPushed {
+      resizeCursor.push()
+      cursorPushed = true
+    }
+    needsDisplay = true
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    guard let dragStart else { return }
+    onResize?(dragStart.width + event.locationInWindow.x - dragStart.pointer, false)
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    guard let dragStart else { return }
+    self.dragStart = nil
+    onResize?(dragStart.width + event.locationInWindow.x - dragStart.pointer, true)
+    hovered = bounds.contains(convert(event.locationInWindow, from: nil))
+    finishCursor()
+    needsDisplay = true
+  }
+
+  private func finishCursor() {
+    if cursorPushed {
+      NSCursor.pop()
+      cursorPushed = false
+    }
+    window?.invalidateCursorRects(for: self)
+  }
+
+  private func cancelInteraction() {
+    let wasDragging = dragStart != nil
+    let wasHovered = hovered
+    dragStart = nil
+    hovered = false
+    finishCursor()
+    if wasDragging { onCancel?() }
+    if wasDragging || wasHovered { needsDisplay = true }
   }
 }
 
@@ -565,11 +676,15 @@ final class ExplorerSidebarRow: NSView, NSDraggingSource {
   var placePath: String?
   var onContext: ((NSEvent) -> Void)?
   var onOpenTab: (() -> Void)?
+  var fileDropHovered = false {
+    didSet { if fileDropHovered != oldValue { needsDisplay = true } }
+  }
   var onDragUpdate: ((NSDraggingInfo, CGFloat) -> NSDragOperation)?
   var onDrop: ((NSDraggingInfo, CGFloat) -> Bool)?
   var onDragExit: (() -> Void)?
   private var downEvent: NSEvent?
   var selected = false { didSet { setAccessibilityValue(selected ? 1 : 0); needsDisplay = true } }
+  var rendersOwnSelection = true { didSet { needsDisplay = true } }
   var expanded = false {
     didSet {
       disclosureButton.iconName = expanded ? "chevronDown" : "chevronRight"
@@ -658,11 +773,13 @@ final class ExplorerSidebarRow: NSView, NSDraggingSource {
   override func mouseDown(with event: NSEvent) {
     if event.modifierFlags.contains(.control) { showContextMenu(with: event); return }
     mousePressed = true; downEvent = event; window?.makeFirstResponder(self)
+    ExplorerMotion.animatePress(of: self, pressed: true)
   }
   override func mouseDragged(with event: NSEvent) {
     guard let path = placePath, let downEvent,
       hypot(event.locationInWindow.x - downEvent.locationInWindow.x, event.locationInWindow.y - downEvent.locationInWindow.y) >= 4 else { return }
     self.downEvent = nil; mousePressed = false
+    ExplorerMotion.animatePress(of: self, pressed: false)
     let item = NSPasteboardItem(); item.setString(path, forType: Self.placeType)
     let drag = NSDraggingItem(pasteboardWriter: item)
     if let bitmap = bitmapImageRepForCachingDisplay(in: bounds) {
@@ -674,6 +791,7 @@ final class ExplorerSidebarRow: NSView, NSDraggingSource {
   override func mouseUp(with event: NSEvent) {
     let shouldOpen = mousePressed && bounds.contains(convert(event.locationInWindow, from: nil))
     mousePressed = false; downEvent = nil
+    ExplorerMotion.animatePress(of: self, pressed: false)
     if shouldOpen { onOpen() }
   }
   override func otherMouseUp(with event: NSEvent) { if event.buttonNumber == 2 { onOpenTab?() } else { super.otherMouseUp(with: event) } }
@@ -720,18 +838,27 @@ final class ExplorerSidebarRow: NSView, NSDraggingSource {
     return actions.isEmpty ? nil : actions
   }
   override func becomeFirstResponder() -> Bool { needsDisplay = true; return true }
-  override func resignFirstResponder() -> Bool { mousePressed = false; needsDisplay = true; return true }
+  override func resignFirstResponder() -> Bool {
+    if mousePressed { ExplorerMotion.animatePress(of: self, pressed: false) }
+    mousePressed = false; needsDisplay = true; return true
+  }
   override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 
   private var defaultTint: NSColor { ExplorerPalette.place(icon) }
 
   override func draw(_ dirtyRect: NSRect) {
     effectiveAppearance.performAsCurrentDrawingAppearance {
-      if selected || hovered {
+      if fileDropHovered {
+        let highlight = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4)
+        ExplorerPalette.accent.withAlphaComponent(0.22).setFill()
+        highlight.fill()
+        ExplorerPalette.accent.setStroke()
+        highlight.stroke()
+      } else if (selected && rendersOwnSelection) || (hovered && !selected) {
         (selected ? ExplorerPalette.active : ExplorerPalette.hover).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4).fill()
       }
-      if selected {
+      if selected && rendersOwnSelection {
         let indicatorHeight: CGFloat = 17
         ExplorerPalette.accent.setFill()
         let indicator = NSRect(x: bounds.minX, y: bounds.midY - indicatorHeight / 2, width: 3, height: indicatorHeight)

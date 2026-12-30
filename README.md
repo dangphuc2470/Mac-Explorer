@@ -4,148 +4,132 @@
   <h3>Familiar workflows. A Mac experience.</h3>
   <p>A native macOS file manager that brings familiar Windows file management habits to your Mac.<br>From work documents to personal photos, built for the files you work with every day.</p>
   <p>
-    <a href="#download-and-install"><strong>Quick install</strong></a> &nbsp;·&nbsp;
-    <a href="#everyday-essentials-within-reach">Features</a> &nbsp;·&nbsp;
+    <a href="#installation"><strong>Quick install</strong></a> &nbsp;·&nbsp;
+    <a href="#highlights">Features</a> &nbsp;·&nbsp;
+    <a href="#benchmarks">Benchmarks</a> &nbsp;·&nbsp;
     <a href="https://github.com/qixiaoyu27/Mac-Explorer/releases">Release notes</a>
   </p>
-  <p><sub>macOS 13 or later · Apple Silicon (M series) · Free and open source</sub></p>
+  <p>
+    <img src="https://img.shields.io/badge/platform-macOS%2013%2B-007ec6" alt="macOS 13+">
+    <img src="https://img.shields.io/badge/chip-Apple%20Silicon-0e7490" alt="Apple Silicon">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-4c8a10" alt="AGPL-3.0 license"></a>
+    <a href="native/README.md"><img src="https://img.shields.io/badge/language-Swift-8641a5?logo=swift&amp;logoColor=white" alt="Swift"></a>
+    <a href="native/README.md"><img src="https://img.shields.io/badge/interface-AppKit-d05b23" alt="AppKit"></a>
+  </p>
 </div>
 
 <br>
 
-![Mac Explorer interface preview](docs/images/explorer-light-0.1.53.png)
+<img src="docs/images/showcase/en-hero-light.webp" width="100%" alt="Travel folder with three tabs, a folder tree, photo thumbnails and the details pane">
 
-<p align="center"><sub>This screenshot shows an early version. The current interface may differ.</sub></p>
+## Installation
 
-Switching to a Mac brings plenty of new things to enjoy, along with habits you already rely on: finding files in a folder tree, pasting a path to jump straight to a destination, or cutting and pasting between folders. Mac Explorer keeps those habits within reach so you can focus on what you are doing.
-
-Whether you are sorting a week's downloads, choosing travel photos, or switching between projects, you can start with familiar workflows and gradually make the views, toolbar, and keyboard shortcuts your own.
-
-## Download and install
-
-Open Terminal and run:
+**One command installs or updates Mac Explorer.** Run it in Terminal for the latest stable release. To update, quit Mac Explorer first and run the same command again.
 
 ```sh
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/qixiaoyu27/Mac-Explorer/refs/heads/main/scripts/install-homebrew.sh)"
+mac_explorer_installer=$(curl -fsSL https://raw.githubusercontent.com/qixiaoyu27/Mac-Explorer/refs/heads/main/native/scripts/install-native.sh) && /bin/bash -c "$mac_explorer_installer" -- --install-and-open
 ```
 
-The command installs Homebrew if needed, then installs Mac Explorer. If the app is already installed, it checks for updates and updates it while preserving your personal files and preferences. Run the same command to check for updates later. Installing Homebrew for the first time may require your Mac login password.
+Mac Explorer is not notarized by Apple. After you confirm with `y`, the [installer](https://github.com/qixiaoyu27/Mac-Explorer/blob/main/native/scripts/install-native.sh) verifies the SHA-256 checksum, removes the quarantine flag from this copy only, and opens the app.
 
-<sub>The app supports macOS 13 or later on Apple Silicon (M series). See the [Homebrew website](https://brew.sh/) for Homebrew's own system requirements.</sub>
-
-> **Opening for the first time**
-> The current version is not notarized by Apple. If macOS blocks it from opening, confirm that you downloaded it from this repository, then allow it in System Settings → Privacy & Security. If macOS explicitly reports malware, do not continue.
-
-<details>
-<summary>Install manually with a DMG</summary>
-
-1. Visit the [download page](https://github.com/qixiaoyu27/Mac-Explorer/releases/latest) and choose the **DMG** installer.
-2. Open the DMG and drag **Mac Explorer** into **Applications**. Quit the previous version before updating.
-3. Open the app and grant access to your Desktop, Documents, or Downloads folders as needed.
-
-</details>
-
-<details>
-<summary>Upgrade from an earlier version</summary>
-
-To upgrade from an earlier Electron version, run the command above. The old in-app updater cannot complete this migration automatically.
-
-Your personal files are unaffected. Preferences such as appearance, keyboard shortcuts, and window sessions need to be set up again. You can import your favorites again through Settings → General → Import Favorites from Finder.
-
-</details>
-
-## Everyday essentials, within reach
-
-File management fills many small moments throughout the day: finding a downloaded attachment, checking a document, or handing organized files to a colleague. Those small tasks deserve tools that feel natural.
+## Highlights
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>Browse with everything in order</h3>
-      <p>Downloads in one place, finished work in a project folder, references somewhere else. Keep each location open in its own tab, browse the folder tree, or enter a path to go straight there.</p>
-      <p>Pin frequently used folders to Quick Access or import your Finder favorites to keep familiar locations close at hand.</p>
+      <img src="docs/images/showcase/en-finder.webp" width="100%" alt="Import Finder favorites and servers">
+      <p><strong>Import Finder favorites and servers</strong><br>Bring folders into Quick Access and saved SMB servers into Network. Existing pins stay put, and servers only connect when you choose.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>Find the right view</h3>
-      <p>Use large icons to pick photos, or names, dates, and sizes to organize documents. Eight views suit different kinds of content, and each folder remembers its layout and sort order.</p>
-      <p>Not sure whether a file is the one you need? Press Space for a quick preview before deciding.</p>
+      <img src="docs/images/showcase/en-regex.webp" width="100%" alt="Search by regular expression">
+      <p><strong>Search by regular expression</strong><br>In regex mode, <code>\.(jpg|heic)$</code> finds both photo formats across subfolders. You can also use plain text, wildcards, date and size filters.</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>Organize with familiar actions</h3>
-      <p>File away scattered downloads, give documents clear names, and package files for sharing. Cut, paste, drag and drop, rename, and undo work in a familiar sequence.</p>
-      <p>Browse an archive before extracting it, or create a ZIP directly when you need to share files.</p>
+      <img src="docs/images/showcase/en-keys.webp" width="100%" alt="Customize your shortcuts">
+      <p><strong>Customize your shortcuts</strong><br>Cut and paste with Ctrl or ⌘. Record your own shortcuts, catch conflicts before saving and reset individual actions to their defaults.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>Make it your own</h3>
-      <p>Choose a light or dark appearance, or follow your system setting. Simplified Chinese, Traditional Chinese, and English let you work in a familiar language.</p>
-      <p>Keep frequent actions on the toolbar and customize keyboard shortcuts to suit the way you work.</p>
+      <img src="docs/images/showcase/en-motion.webp" width="100%" alt="Native motion, with an off switch">
+      <p><strong>Native motion, with an off switch</strong><br>Spring animations smooth out tab changes and pane transitions. Prefer an instant switch? Turn off animations in Appearance without affecting other apps.</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>Different locations, one place to browse</h3>
-      <p>Local documents, iCloud Drive, external disks, and network shares each have their uses. Reach them through familiar navigation without searching for a different entry point each time.</p>
-      <p>From personal files to shared folders, give everyday organization a clear starting point.</p>
+      <img src="docs/images/showcase/en-terminal.webp" width="100%" alt="Open the current folder in your terminal">
+      <p><strong>Open the current folder in your terminal</strong><br>Add a terminal button to the toolbar. Choose Terminal, Warp, iTerm2, Ghostty or another terminal app that opens folders.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>Check project details as you work</h3>
-      <p>When working on code projects, use Git / SVN integration to inspect file status and differences and perform version control actions as needed.</p>
-      <p>When you do not need these features, turn off detection and focus on the files in front of you.</p>
+      <img src="docs/images/showcase/en-git.webp" width="100%" alt="Git and SVN integration">
+      <p><strong>Git and SVN integration</strong><br>See status badges on files and parent folders. Right-click to inspect diffs, stage files or commit changes. Requires the corresponding Git or SVN command-line tools.</p>
     </td>
   </tr>
 </table>
 
-<br>
+<sub>Offscreen native captures with sample files. Wallpaper and travel photos generated with AI.</sub>
 
-## Familiar, with room for your choices
+### Windows and Mac shortcuts
 
-### At home alongside Finder
+Press `Ctrl+L` to paste a Windows share path like `\\server\share`. Cut and paste across tabs and press Space for Quick Look. Each folder remembers its layout, sort order and column widths.
 
-Keep using Finder, and open Mac Explorer when you want a folder tree, multiple tabs, or a familiar cut-and-paste workflow. They can coexist, so you do not have to change every habit at once. macOS still manages folder access permissions, and you choose which system integrations to enable.
+In the file list, type `D` to select the first file or folder starting with D. Keep typing to narrow the match, or press `Tab` to cycle through matches. Pause for more than a second to start over.
 
-### Care for every file you organize
+| Action | Windows | Mac |
+| :--- | :--- | :--- |
+| Cut and paste | `Ctrl+X`, `Ctrl+V` | `⌘X`, `⌘V` |
+| Edit the address | `Alt+D` or `Ctrl+L` | `⇧⌘G` |
+| Go up one level | `Alt+↑` | `⌘↑` |
+| New tab | `Ctrl+T` | `⌘T` |
+| Rename | `F2` | `Return` |
 
-Files hold your work, and sometimes photos you only had one chance to take. Regular deletion moves files to the system Trash. Copying, moving, and extracting files will not silently overwrite files with the same name. Clear results and visible confirmations where they matter are part of the experience we value.
+## Benchmarks
 
-### Free, open source, and shaped together
+### Finder and Mac Explorer · Copies and same-volume moves
 
-Use it freely, read the source, suggest improvements, or contribute to development. An awkward interaction or an unclear message is worth discussing. By paying attention to these small details, we hope to make Mac Explorer more useful over time.
+Copying one folder containing **20,000 files** took **4.27 s** in Finder and **1.94 s** in Mac Explorer. Copying its 200 subfolders as a batch took **6.77 s** and **1.97 s**, respectively.
 
-<details>
-<summary>Common keyboard shortcuts</summary>
+We timed each call until it returned. Finder ran via AppleScript, including interprocess communication and the reply. Mac Explorer ran through its transfer core directly. Returning a large list of files to the script can take substantial time. **These timings do not measure the speed of drag-and-drop or paste in the two apps.**
 
-| Action | Shortcut |
-| --- | --- |
-| Copy / Cut / Paste | ⌘C / ⌘X / ⌘V |
-| New tab | ⌘T |
-| Go to folder | ⇧⌘G |
-| Search | ⌘F |
-| Rename | Return or F2 |
-| Quick Look | Space |
-| Move to Trash | ⌘⌫ |
-| Open settings | ⌘, |
+![Finder (AppleScript) / Mac Explorer (Core) · Copy one folder 4.27 s / 1.94 s · Copy 200 subfolders 6.77 s / 1.97 s · Copy 1,000 files 5,969.40 ms / 81.37 ms · Move one folder 61.12 ms / 0.48 ms · Move 200 subfolders 903.30 ms / 70.95 ms · Move 1,000 files 3,812.28 ms / 40.03 ms](docs/images/perf/file-operations.svg)
 
-Find more actions and customization options in the app menus and settings.
+<sub>Apple M6 · 24 GiB RAM · Internal APFS SSD · 4 KiB per file. Medians of four rounds with alternating order. We verified names, contents and source state after every run. Bar lengths are comparable within each row.</sub>
 
-</details>
+[Methods and per-run results (Chinese)](docs/FINDER_COMPARISON.md) · [Benchmark source](native/scripts/FinderComparison.swift)
 
-## Feedback and contributions
+### Mac Explorer version comparison · Browsing and search
 
-If a step makes you pause, or a familiar action still feels awkward, please [let us know](https://github.com/qixiaoyu27/Mac-Explorer/issues). Describing what you were trying to do and what happened helps us understand the problem. For bug reports, include the app version, macOS version, and steps to reproduce, and remove any private information.
+Reading a directory with 10,000 entries went from **71.28 ms to 11.28 ms**. A wildcard search across 20,000 files went from **150.51 ms to 5.24 ms**. Across 23 tests, the geometric mean speedup was **7.44×** over the v1.15.0 source.
 
-Contributions to code, testing, and documentation are welcome. See the [development guide](native/README.md) and [contribution guidelines](AGENTS.md). Thank you to everyone who takes the time to try the app, share feedback, and contribute to making this project better.
+![Speedups over v1.15.0. Read a directory 6.32×, sort by type 37.10×, wildcard search 28.72×, load thumbnails 5.19× and switch views and group files 4.40×.](docs/images/perf/browsing-en.svg)
 
-<details>
-<summary>Versioning policy</summary>
+### Peak memory use compared with v1.15.0
 
-<a id="versioning-policy"></a>
+- The core benchmark process used **61% less** memory at peak, dropping from 152.0 to 59.1 MiB.
+- The UI benchmark process used **29% less**, dropping from 355.9 to 251.5 MiB.
 
-We follow SemVer: PATCH for compatible fixes, MINOR for compatible features, and MAJOR for incompatible changes. Version numbers change only for official GitHub releases, not for everyday development, testing, or local builds. Published versions, tags, and release assets are never overwritten.
+<sub>Browsing and memory figures come from the pre-merge comparison against v1.15.0. Times are medians of 5–9 runs with warm caches for directory reads and searches.</sub>
 
-</details>
+[Full report in Chinese](docs/PERFORMANCE_BENCHMARK.md) · [Batch operation benchmarks](native/scripts/perf-bench-20k.py) · [Browsing and search benchmarks](native/scripts/perf-bench.py)
+
+## FAQ
+
+**Does it replace Finder?** No. You can use both. Mac Explorer only changes the default file viewer with your consent, and you can switch back to Finder in Settings.
+
+**What happens if a file already exists?** Copying, moving, and extracting files won't silently overwrite existing items. Regular local deletions go to the Trash, where you can restore them.
+
+## Contributing
+
+[Report a bug or request a feature](https://github.com/qixiaoyu27/Mac-Explorer/issues/new/choose) · [Contributing guide](CONTRIBUTING.md#english) · [Build and test locally](native/README.md)
+
+### Versioning
+
+We follow SemVer: PATCH for compatible fixes, MINOR for compatible features, and MAJOR for breaking changes. We bump versions only for official releases and never overwrite published releases, tags, or assets.
 
 ---
 
-[GPL-3.0 license](LICENSE) · Interface icons include [Lucide artwork (ISC)](native/ICON-LICENSE.txt)
+<a href="https://llm.ching-jade.com/home"><img src="docs/images/qingyu-api-logo.png" width="44" align="left" alt=""></a>
+**[Qingyu API](https://llm.ching-jade.com/home)** is the author's own AI API gateway, not a sponsor.<br>
+[Browse models and pricing](https://llm.ching-jade.com/home).
+
+[AGPL-3.0](LICENSE) &nbsp; · &nbsp; [Lucide icons (ISC)](native/ICON-LICENSE.txt) &nbsp; · &nbsp; [Release notes](https://github.com/qixiaoyu27/Mac-Explorer/releases) &nbsp; · &nbsp; [Star history](https://www.star-history.com/#qixiaoyu27/Mac-Explorer&Date)

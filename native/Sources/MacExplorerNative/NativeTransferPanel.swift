@@ -10,6 +10,7 @@ final class NativeTransferPanel: NSObject, NSWindowDelegate {
   let statistics = NSTextField(labelWithString: "")
   let cancel = NSButton(title: NL("取消"), target: nil, action: nil)
   private var finished = false
+  private var acceptedCopyAttributes = Set<String>()
   private var lastUpdate = Date.distantPast
   private var lastMode: FileTransferMode?
   private var phase: FileTransferPhase = .preparing
@@ -35,7 +36,20 @@ final class NativeTransferPanel: NSObject, NSWindowDelegate {
     for view in [label, progress, statistics, cancel] { window.contentView?.addSubview(view) }
     if let parent { window.setFrameOrigin(NSPoint(x: parent.frame.midX - 220, y: parent.frame.midY - 88)) } else { window.center() }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-      guard let self, self.showsWindows, !self.finished else { return }; self.window.orderFront(nil)
+      guard let self, self.showsWindows, !self.finished else { return }
+      self.window.orderFront(nil)
+      if let contentView = self.window.contentView {
+        ExplorerMotion.animateEntrance(
+          of: contentView,
+          fromScale: 0.955,
+          fromOffset: CGPoint(x: 0, y: 10),
+          fromOpacity: 0.2,
+          stiffness: ExplorerMotion.Spring.sheet.stiffness,
+          damping: ExplorerMotion.Spring.sheet.damping,
+          maxDuration: 0.19,
+          key: "explorer.transfer.open"
+        )
+      }
     }
   }
   @objc private func cancelTransfer() {
@@ -51,7 +65,17 @@ final class NativeTransferPanel: NSObject, NSWindowDelegate {
     if phase == .preparing { setPhase(.copying) }
     if phase != .copying { renderStatistics(); return }
     label.stringValue = value.mode == .serverSide ? NL("服务端复制：{0}", value.source.lastPathComponent) : value.source.lastPathComponent; label.toolTip = value.source.path
-    progress.stopAnimation(nil); progress.isIndeterminate = false; progress.maxValue = Double(max(1, value.totalBytes)); progress.doubleValue = Double(value.completedBytes)
+    progress.stopAnimation(nil); progress.isIndeterminate = false; progress.maxValue = Double(max(1, value.totalBytes))
+    let nextValue = Double(value.completedBytes)
+    if ExplorerMotion.isEnabled && window.isVisible && nextValue > progress.doubleValue {
+      NSAnimationContext.runAnimationGroup { context in
+        context.duration = 0.095
+        context.timingFunction = ExplorerMotion.smoothOutCurve
+        progress.animator().doubleValue = nextValue
+      }
+    } else {
+      progress.doubleValue = nextValue
+    }
     renderStatistics()
   }
   func setPhase(_ value: FileTransferPhase) {
@@ -102,12 +126,22 @@ final class NativeTransferPanel: NSObject, NSWindowDelegate {
   }
   func problem(_ value: FileTransferProblem, completion: @escaping (FileTransferDecision) -> Void) {
     guard !finished, control?.isCancelled != true else { completion(.cancel); return }
+    if let name = value.smbCopyAttribute, acceptedCopyAttributes.contains(name) {
+      completion(.continueWithoutProperties); return
+    }
     let alert = NSAlert(); alert.messageText = value.propertyLoss ? NL("无法保留全部文件属性") : NL("操作中断")
     alert.informativeText = value.source.lastPathComponent + "\n" + value.message
     var decisions: [FileTransferDecision] = [.retry]
     alert.addButton(withTitle: NL("重试"))
     if value.propertyLoss {
-      alert.informativeText += "\n" + (value.moving ? NL("继续移动将移除来源，部分属性可能丢失。") : NL("继续复制可能丢失部分属性。"))
+      if value.smbCopyAttribute != nil {
+        alert.informativeText += "\n" + NL("仍然复制会保留原文件，副本可能缺少此属性。")
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = NL("本次复制中，同名属性写入被拒时仍然复制")
+        alert.suppressionButton?.state = .off
+      } else {
+        alert.informativeText += "\n" + (value.moving ? NL("继续移动将移除来源，部分属性可能丢失。") : NL("继续复制可能丢失部分属性。"))
+      }
       alert.addButton(withTitle: value.moving ? NL("仍然移动") : NL("仍然复制")); decisions.append(.continueWithoutProperties)
     } else if value.collision {
       alert.addButton(withTitle: NL("保留两者")); decisions.append(.keepBoth)
@@ -119,9 +153,13 @@ final class NativeTransferPanel: NSObject, NSWindowDelegate {
     }
     alert.addButton(withTitle: NL("取消")); decisions.append(.cancel)
     alert.buttons.last?.keyEquivalent = "\u{1b}"
-    present(alert) { response in
+    present(alert) { [weak self, weak alert] response in
       let index = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-      completion(decisions.indices.contains(index) ? decisions[index] : .cancel)
+      let choice = decisions.indices.contains(index) ? decisions[index] : .cancel
+      if choice == .continueWithoutProperties, alert?.suppressionButton?.state == .on, let name = value.smbCopyAttribute {
+        self?.acceptedCopyAttributes.insert(name)
+      }
+      completion(choice)
     }
   }
 }
