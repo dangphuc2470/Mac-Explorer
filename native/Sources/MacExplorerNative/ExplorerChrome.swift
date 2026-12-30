@@ -214,15 +214,16 @@ final class ExplorerButton: NSButton {
       let textWidth = min(ceil((title as NSString).size(withAttributes: [.font: explorerLabelFont]).width), max(0, bounds.width - horizontalPadding * 2 - fixedWidth))
       var x = alignment == .left ? horizontalPadding : bounds.midX - (fixedWidth + textWidth) / 2
       if let iconName {
-        drawExplorerImage(ExplorerIcons.image(iconName, size: iconDimension, color: iconColor), in: NSRect(x: x, y: bounds.midY - iconDimension / 2, width: iconDimension, height: iconDimension), fraction: isEnabled ? 1 : 0.35)
+        let iconY = (bounds.midY - iconDimension / 2).rounded()
+        drawExplorerImage(ExplorerIcons.image(iconName, size: iconDimension, color: iconColor), in: NSRect(x: x.rounded(), y: iconY, width: iconDimension, height: iconDimension), fraction: isEnabled ? 1 : 0.35)
         x += iconDimension + 6
       }
       if !title.isEmpty {
-        drawExplorerText(title, in: NSRect(x: x, y: bounds.minY, width: textWidth + 1, height: bounds.height), color: ExplorerPalette.text.withAlphaComponent(isEnabled ? 1 : 0.35))
+        drawExplorerText(title, in: NSRect(x: x.rounded(), y: bounds.minY, width: textWidth + 1, height: bounds.height), color: ExplorerPalette.text.withAlphaComponent(isEnabled ? 1 : 0.35))
         x += textWidth + 6
       }
       if showsDropdown {
-        drawExplorerImage(ExplorerIcons.image("chevronDown", size: 12), in: NSRect(x: x, y: bounds.midY - 6, width: 12, height: 12))
+        drawExplorerImage(ExplorerIcons.image("chevronDown", size: 12), in: NSRect(x: x.rounded(), y: (bounds.midY - 6).rounded(), width: 12, height: 12))
       }
       if isEnabled && window?.firstResponder === self && ExplorerFocus.keyboardVisible { drawExplorerFocus(in: bounds) }
     }

@@ -102,7 +102,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
   private var isCut = false
   private var clipboardChange = -1
   private var shortcutOverrides: [String: String] = [:]
-  private var toolbarOrder = ["cut", "copy", "paste", "rename", "trash"]
+  private var toolbarOrder = ["cut", "copy", "paste", "rename", "share", "trash"]
   var fileErrorNetworkLocation: (URL) -> Bool? = NativeFileFailure.networkLocation
   var recycleItem: (URL, URL?, NSWindow) async throws -> URL = { try await NativeRecycle.recycle($0, cloudRoot: $1, window: $2) }
   private(set) var detailColumns = DetailColumns()
@@ -211,7 +211,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     shortcutOverrides = defaults.dictionary(forKey: "shortcuts") as? [String: String] ?? [:]
     searchFilters = FileSearchFilters(propertyList: defaults.dictionary(forKey: "searchFilters"))
     if let saved = defaults.stringArray(forKey: "toolbar") {
-      let allowed = Set(["cut", "copy", "paste", "rename", "batchRename", "trash", "airdrop", "terminal", "undo", "refresh"])
+      let allowed = Set(["cut", "copy", "paste", "rename", "batchRename", "share", "trash", "airdrop", "terminal", "undo", "refresh"])
       var seen = Set<String>(); toolbarOrder = saved.filter { allowed.contains($0) && seen.insert($0).inserted }
     }
     showHidden = defaults.bool(forKey: "showHidden")
@@ -428,6 +428,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       ("paste", "paste", NL("粘贴 ⌘V"), { [weak self] in self?.pasteFiles() }),
       ("rename", "rename", NL("重命名 F2"), { [weak self] in self?.renameSelected() }),
       ("batchRename", "rename", NL("批量重命名"), { [weak self] in self?.batchRenameSelected() }),
+      ("share", "share", NL("共享"), { [weak self] in self?.shareSelected() }),
       ("trash", "trash", NL("删除 ⌘⌫"), { [weak self] in self?.trashSelected() }),
       ("airdrop", "airdrop", NL("隔空投送"), { [weak self] in self?.sendAirDrop() }),
       ("terminal", "terminal", NL("在终端中打开"), { [weak self] in self?.openTerminal() }),
@@ -570,13 +571,13 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     let navGap: CGFloat = width <= 900 ? 8 : 14, left: CGFloat = width <= 900 ? 10 : 14
     let historyGap: CGFloat = width <= 900 ? 3 : 9
     let navButtonHeight: CGFloat = 34
-    let navButtonY = navigationBar.bounds.midY - navButtonHeight / 2
+    let navButtonY = (navigationBar.bounds.midY - navButtonHeight / 2).rounded()
     var x = left
     for control in [backButton, forwardButton, upButton, refreshButton] { control.frame = NSRect(x: x, y: navButtonY, width: 30, height: navButtonHeight); x += 30 + historyGap }
     x += navGap - historyGap
     let searchWidth: CGFloat = width <= 900 ? 182 : width <= 1100 ? 200 : 245
     let fieldHeight: CGFloat = 35
-    let fieldY = navigationBar.bounds.midY - fieldHeight / 2
+    let fieldY = (navigationBar.bounds.midY - fieldHeight / 2).rounded()
     searchBox.frame = NSRect(x: width - 18 - searchWidth, y: fieldY, width: searchWidth, height: fieldHeight)
     addressBar.frame = NSRect(x: x, y: fieldY, width: max(100, searchBox.frame.minX - navGap - x), height: fieldHeight)
     let gap: CGFloat = width <= 900 ? 4 : width <= 1100 ? 6 : 10
@@ -589,8 +590,8 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     let groupWidth = min(fullWidth, max(35, width - toolsX - (2 * gap + 1 + menuWidth + gap + menuWidth + gap + 35 + gap + previewWidth + 17)))
     let trackHeight = fullWidth > groupWidth ? ExplorerScroller.thickness : 0
     let commandButtonHeight: CGFloat = 34
-    let commandY = commandBar.bounds.midY - (commandButtonHeight + trackHeight) / 2
-    let dividerY = commandY + (commandButtonHeight - 20) / 2
+    let commandY = (commandBar.bounds.midY - (commandButtonHeight + trackHeight) / 2).rounded()
+    let dividerY = (commandY + (commandButtonHeight - 20) / 2).rounded()
     newButton.frame = NSRect(x: x, y: commandY, width: newWidth, height: commandButtonHeight); x += newWidth + gap
     for (key, button) in commands { button.isHidden = !toolbarOrder.contains(key) }
     firstDivider.isHidden = toolbarOrder.isEmpty; secondDivider.isHidden = toolbarOrder.isEmpty; commandToolsScroll.isHidden = toolbarOrder.isEmpty
@@ -1423,7 +1424,7 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
     commands["cut"]?.isEnabled = count > 0 && !busy && !viewingTrash; commands["copy"]?.isEnabled = count > 0 && !busy
     commands["paste"]?.isEnabled = canPasteFiles && !busy && writable
     let network = networkDeletionHint
-    commands["rename"]?.isEnabled = count == 1 && !busy && !viewingTrash; commands["trash"]?.isEnabled = count > 0 && !busy && !viewingTrash && !network
+    commands["rename"]?.isEnabled = count == 1 && !busy && !viewingTrash; commands["share"]?.isEnabled = count > 0 && !busy; commands["trash"]?.isEnabled = count > 0 && !busy && !viewingTrash && !network
     commands["trash"]?.toolTip = network ? NL("暂不支持删除网络项目。") : NL("删除") + " " + shortcutHint("trash")
     commands["airdrop"]?.isEnabled = count > 0 && !busy; commands["terminal"]?.isEnabled = directory.isFileURL && !busy
     commands["undo"]?.isEnabled = !undoChanges.isEmpty && !busy; commands["refresh"]?.isEnabled = !busy
@@ -2663,6 +2664,16 @@ final class BrowserController: NSViewController, NSMenuItemValidation, NSTableVi
       if selectResults, let index = self.tabs.firstIndex(where: { $0.id == origin }), self.tabs[index].directory == originDirectory { self.recordOperationSelection(Set(result.succeeded.map(\.path)), tab: index) }
       if self.tabs[self.activeTab].id == origin && self.directory == originDirectory { self.reload() } else { self.updateStatus() }
     }
+  }
+  private func shareSelected() {
+    let urls = selectedEntries().map(\.url)
+    guard !urls.isEmpty, let button = commands["share"] else { return }
+    let services = NSSharingService.sharingServices(forItems: urls)
+    guard !services.isEmpty else { sendAirDrop(); return }
+    let items = services.map { service in
+      ExplorerMenuItem(title: service.title, applicationImage: service.image, action: { service.perform(withItems: urls) })
+    }
+    ExplorerMenu.present(items, below: button)
   }
   private func sendAirDrop() { let urls = selectedEntries().map(\.url); guard !urls.isEmpty else { return }; NSSharingService(named: .sendViaAirDrop)?.perform(withItems: urls) }
   private func openTerminal(at url: URL? = nil) {
